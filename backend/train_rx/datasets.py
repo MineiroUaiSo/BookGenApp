@@ -25,7 +25,7 @@ from typing import Iterable, Optional
 import numpy as np
 from PIL import Image
 
-from .config import PAX_FRONTAL, PAX_PERFIL, TASKS
+from .config import PAX_NAMES, TASKS, channels_for
 from .preprocess import autocrop, resize_f32, resize_mask, to_gray_u8
 
 MANUAL_SOURCES = ("jsrt_masks", "montgomery", "shenzhen")
@@ -188,12 +188,13 @@ class CacheBuilder:
 
 
 # --------------------------------------------------------------------------- sintetico (fumaca)
-def synthetic_cache(task: str, size: int, n_train: int = 8, n_val: int = 4, n_test: int = 2, seed: int = 0) -> Cache:
+def synthetic_cache(task: str, size: int, n_train: int = 8, n_val: int = 4, n_test: int = 2, seed: int = 0,
+                    preset: str = "basico") -> Cache:
     from .synthetic import make_samples
-    ch = TASKS[task]
+    ch = channels_for(task, preset)
     b = CacheBuilder(ch, size)
     for split, n, off in (("train", n_train, 0), ("val", n_val, 1000), ("test", n_test, 2000)):
-        for rid, img, m in make_samples(task, n, size, seed + off):
+        for rid, img, m in make_samples(task, n, size, seed + off, channels=ch):
             b.add(f"{rid}_{split}", "synthetic", split, (img * 255).astype(np.uint8), m, real=False, crop=False)
     return b.build()
 
@@ -268,14 +269,29 @@ def paxray_volumes(raw: Path, split: str = "train_val") -> list[dict]:
     return sorted(rows, key=lambda r: r["volume_id"])
 
 
+def pax_channel_map(labels_csv: Path, view: str, channels: list[str]) -> dict[str, list[int]]:
+    """Resolve cada canal nosso em indices de labels.csv (regex sobre o nome; so classes definidas na vista).
+    Varios indices = uniao (fundir classes finas, ex.: costelas por lado). Canal sem classe -> erro explicito."""
+    rows = list(csv.DictReader(open(labels_csv)))
+    col = "in_lateral" if view == "lateral" else "in_frontal"
+    out: dict[str, list[int]] = {}
+    for ch in channels:
+        rx = re.compile(r"^(?:" + PAX_NAMES[ch] + r")$", re.I)
+        idx = [int(r["channel"]) for r in rows if rx.match(r["name"].strip()) and r.get(col) == "1"]
+        if not idx:
+            raise KeyError(f"canal {ch!r} sem classe do PAX-Ray++ na vista {view} (regex {PAX_NAMES[ch]!r})")
+        out[ch] = idx
+    return out
+
+
 def paxray_cache(raw: Path, task: str, size: int, max_volumes: int, seed: int = 0, val_pct: int = 15,
                  split_name: str = "train_val", fixed_split: Optional[str] = None,
-                 log=print) -> tuple[Cache, dict]:
+                 log=print, preset: str = "basico") -> tuple[Cache, dict]:
     """Extrai imagens (paxray_images.tar.gz) + canais do `paxray_labels.zip` (npy densos 159x512x512 bool).
     split_name 'train_val' (treino+val por hash do paciente) ou 'test' (so avaliacao final; fixed_split='test')."""
     view = "lateral" if task == "perfil" else "frontal"
-    cmap = PAX_PERFIL if task == "perfil" else PAX_FRONTAL
-    channels = TASKS[task]
+    channels = channels_for(task, preset)
+    cmap = pax_channel_map(raw / "labels.csv", view, channels)
     vols = paxray_volumes(raw, split_name)
     if split_name == "test" and max_volumes:        # mesma regra do coletor local (passo regular sobre ids ordenados)
         step = max(1, len(vols) // max_volumes)
@@ -300,7 +316,7 @@ def paxray_cache(raw: Path, task: str, size: int, max_volumes: int, seed: int = 
             v = want[stem]
             img = np.asarray(Image.open(io.BytesIO(tf.extractfile(member).read())).convert("L"))
             lab = np.load(io.BytesIO(zf.read(key)))
-            masks = {ch: lab[idx] for ch, idx in cmap.items()}
+            masks = {ch: (lab[idx[0]] if len(idx) == 1 else lab[idx].any(0)) for ch, idx in cmap.items()}
             split = fixed_split or inner_split("paxray_trainval", stem, val_pct, key=v["patient_key"])
             b.add(stem, "paxray_trainval" if split_name == "train_val" else "paxray_test", split, img, masks,
                   real=False, crop=False, group=v["patient_key"])

@@ -103,3 +103,32 @@ def test_cache_roundtrip(tmp_path):
     d = datasets.Cache.load(tmp_path / "c.npz")
     assert len(d) == len(c) and np.array_equal(d.masks(0), c.masks(0)) and d.channels == c.channels
     assert set(d.split.tolist()) == {"train", "val", "test"}
+
+
+def test_presets_and_reliability(tmp_path):
+    b, e = config.channels_for("frontal-nc"), config.channels_for("frontal-nc", "estendido")
+    assert b == config.FRONTAL_NC and set(b) < set(e) and {"ribs_left", "aorta_arch", "tracheal_bifurcation"} <= set(e)
+    assert config.channels_for("frontal-open", "estendido") == config.FRONTAL_OPEN
+    assert "ribs" in config.channels_for("perfil", "estendido")
+    r = smoke_run("perfil", str(tmp_path), log=lambda *_: None, epochs=1, preset="estendido")
+    card = json.loads(Path(r["export"]["model_card"]).read_text())
+    assert card["preset"] == "estendido" and card["channels"] == config.channels_for("perfil", "estendido")
+    rel = card["structure_reliability"]
+    assert set(rel) == set(card["channels"]) and all(v["status"] in ("confiavel", "nao_confiavel") for v in rel.values())
+    assert all(rel[c]["val_dice"] is None or rel[c]["val_dice"] < 0.5 for c in card["default_hidden"])
+    assert set(card["default_hidden"]) == {c for c, v in rel.items() if v["status"] == "nao_confiavel"}
+    assert "humerus" in card["unavailable_structures"]
+
+
+def test_pax_channel_map_resolves_from_labels_csv(tmp_path):
+    rows = ["channel,name,group,type,derivation,description,postprocessing,in_frontal,in_lateral,a,b",
+            "0,spine,V,d,a,x,y,1,1,0,0", "36,posterior 12th rib right,R,d,a,x,y,1,0,0,0", "37,posterior 12th rib left,R,d,a,x,y,1,0,0,0",
+            "38,anterior 11th rib right,R,d,a,x,y,1,0,0,0", "82,12th rib,R,d,a,x,y,1,1,0,0", "83,posterior 11th rib,R,d,a,x,y,1,1,0,0",
+            "134,lung,L,d,a,x,y,1,1,0,0", "135,right lung,L,d,a,x,y,1,0,0,0"]
+    f = tmp_path / "labels.csv"
+    f.write_text("\n".join(rows))
+    m = datasets.pax_channel_map(f, "frontal", ["spine", "ribs_right", "ribs_left", "right_lung"])
+    assert m == {"spine": [0], "ribs_right": [36, 38], "ribs_left": [37], "right_lung": [135]}
+    assert datasets.pax_channel_map(f, "lateral", ["ribs", "lung_field"]) == {"ribs": [82, 83], "lung_field": [134]}
+    with pytest.raises(KeyError):
+        datasets.pax_channel_map(f, "lateral", ["right_lung"])        # nao definido no perfil

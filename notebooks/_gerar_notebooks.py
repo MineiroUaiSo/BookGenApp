@@ -69,18 +69,20 @@ print("saídas em:", RUN)
 print("dados/caches em:", WORK, "(disco temporário do Colab: some ao fechar a sessão; o Drive guarda só o que importa)")
 
 if SMOKE:
-    cfg = config.smoke_config(VARIANT, str(RUN), NOTEBOOK)
+    cfg = config.smoke_config(VARIANT, str(RUN), NOTEBOOK, PRESET)
     cfg.epochs = EPOCHS if EPOCHS <= 3 else 2
     import importlib.util
     if importlib.util.find_spec("segmentation_models_pytorch") is None:
         cfg.arch = "tiny"
 else:
-    cfg = config.RunConfig(task=VARIANT, notebook=NOTEBOOK, arch=ARCH, img_size=IMG_SIZE, epochs=EPOCHS,
+    cfg = config.RunConfig(task=VARIANT, preset=PRESET, notebook=NOTEBOOK, arch=ARCH, img_size=IMG_SIZE, epochs=EPOCHS,
                            batch_size=BATCH_SIZE, lr=LR, run_root=str(RUN), seed=SEED, paxray_max_volumes=PAXRAY_MAX_VOLUMES,
                            num_workers=2 if IN_COLAB else 0, use_jsrt=USE_JSRT, use_montgomery=USE_MONTGOMERY,
                            use_shenzhen=USE_SHENZHEN, use_paxray=USE_PAXRAY)
 (RUN / "config.json").write_text(json.dumps(cfg.to_dict(), indent=1))
-print(json.dumps({k: v for k, v in cfg.to_dict().items() if k in ("task", "arch", "img_size", "epochs", "batch_size", "smoke")}))
+print(json.dumps({k: v for k, v in cfg.to_dict().items() if k in ("task", "preset", "arch", "img_size", "epochs", "batch_size", "smoke")}))
+print(f"estruturas ({len(cfg.channels)}):", ", ".join(cfg.channels))
+print("sem classe de treino (não disponível):", ", ".join(config.UNAVAILABLE))
 '''
 
 DATA = '''
@@ -145,6 +147,9 @@ print("Arquivos para trazer de volta ao MedLens (pasta do Drive: MeuDrive/MedLen
 for p in sorted((RUN / "export").iterdir()):
     print("  ", p.name, f"{p.stat().st_size / 1e6:.1f} MB")
 print("\\nsha256:", card["onnx"]["sha256"])
+print("\\nDice de validação por estrutura (< 0,5 = NÃO CONFIÁVEL, o backend não mostra por padrão):")
+for k, v in card["structure_reliability"].items():
+    print(f"  {k:<22} {v['val_dice']}  n={v['n_val']}  {v['status']}")
 print("Ressalva:", card["disclaimer"])
 print("Licença:", card["license_notes"])
 # Download direto pelo navegador (opcional, só no Colab):
@@ -187,6 +192,8 @@ VARIANT = "{variant_default}"   # {task_choices}
 EPOCHS = 60              # 60–100 recomendado; no teste rápido é ignorado
 IMG_SIZE = 512           # lado da imagem de entrada (512 = padrão do projeto)
 BATCH_SIZE = 16          # T4 (16 GB) aguenta 16 @512; reduza para 8 se faltar memória
+PRESET = "basico"        # "basico" = alvos originais | "estendido" = + aorta (arco/asc./desc.), carina (região), artéria pulmonar, costelas D/E, escápulas, esôfago, cardiomediastino... (ver README)
+PRESET = "basico"        # "basico" = alvos originais | "estendido" = + arco/ascendente/descendente da aorta, região da carina, artéria pulmonar, costelas, escápulas, esôfago, cardiomediastino (ver README)
 ARCH = "unet-mnv3"       # "unet-mnv3" (MobileNetV3-Large) | "unet-effnet-lite" (EfficientNet-Lite0)
 LR = 1e-3
 SEED = 0

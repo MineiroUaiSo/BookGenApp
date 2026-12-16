@@ -297,6 +297,19 @@ def feedback(study_id: str, body: FeedbackRequest):
 
 
 # ------------------------------------------------------------------ RX
+def _save_norm_artifact(study_id: str, iid: str, res: RXImageAnalysis) -> None:
+    """Lote A (filtros): grava a imagem normalizada pela análise (a mesma das máscaras) como artefato do estudo,
+    para GET /instances/{id}/render.png?source=analysis. É PHI: fica em studies/<id>/artifacts e sai com o estudo
+    (exclusão manual/retenção). Falha aqui nunca derruba a análise."""
+    try:
+        import base64
+
+        if res.image_png_b64:
+            store.put_artifact(study_id, f"rx_norm_{iid}.png", base64.b64decode(res.image_png_b64.split(",")[-1]))
+    except Exception:
+        logging.getLogger(__name__).warning("rx_norm artifact not saved", exc_info=False)
+
+
 def _analyze_images(study: StudyInfo, ids: list[str],
                     overrides: Optional[dict[str, BodyRegion]] = None) -> list[RXImageAnalysis]:
     from app.rx import analyze_image
@@ -313,6 +326,7 @@ def _analyze_images(study: StudyInfo, ids: list[str],
             ps = pixel_spacing_mm(ds)
             if ps:
                 res.pixel_spacing_mm = list(ps)
+        _save_norm_artifact(study.study_id, iid, res)
         out.append(res)
     return out
 

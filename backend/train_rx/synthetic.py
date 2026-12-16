@@ -1,6 +1,8 @@
 """Fantomas sinteticos com mascaras de referencia: SO para o modo fumaca/testes (nao tem valor clinico)."""
 from __future__ import annotations
 
+import zlib
+
 import numpy as np
 
 from .config import FRONTAL_NC, PERFIL
@@ -69,12 +71,21 @@ def perfil_phantom(size: int = 128, seed: int = 0) -> tuple[np.ndarray, dict[str
     return np.clip(img, 0, 1), masks
 
 
-def make_samples(task: str, n: int, size: int = 128, seed: int = 0):
-    """Lista de (id, img float32 [0,1], {canal: bool}) para o canal-conjunto da tarefa."""
-    ch = PERFIL if task == "perfil" else (FRONTAL_NC if task == "frontal-nc" else FRONTAL_NC[:5])
+def make_samples(task: str, n: int, size: int = 128, seed: int = 0, channels=None):
+    """Lista de (id, img float32 [0,1], {canal: bool}). Canais fora do fantoma (preset estendido) viram elipses
+    deterministicas por nome (so para exercitar o pipeline)."""
+    ch = list(channels) if channels else (PERFIL if task == "perfil" else (FRONTAL_NC if task == "frontal-nc" else FRONTAL_NC[:5]))
     gen = perfil_phantom if task == "perfil" else frontal_phantom
     out = []
     for i in range(n):
         img, m = gen(size, seed * 10_000 + i)
-        out.append((f"synthetic_{task}_{i:04d}", img, {k: m[k] for k in ch}))
+        mm = {}
+        for k in ch:
+            if k in m:
+                mm[k] = m[k]
+            else:
+                h = zlib.crc32(k.encode())
+                mm[k] = _ell((size, size), size * (0.2 + 0.6 * ((h >> 3) % 100) / 100), size * (0.2 + 0.6 * ((h >> 11) % 100) / 100),
+                             size * 0.05, size * 0.05)
+        out.append((f"synthetic_{task}_{i:04d}", img, mm))
     return out

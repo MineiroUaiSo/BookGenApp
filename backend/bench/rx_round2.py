@@ -1,13 +1,19 @@
-"""Round-2 RX tuning harness: feature cache + dev/test evaluation with a split fixed BEFORE tuning.
+"""RX round-6 feature cache (lote B0): untagged `analyze_image` with models, per image, for offline rule design.
 
-    python -m bench.rx_round2 extract --source iu --workers 4 [--limit N]
-    python -m bench.rx_round2 extract --source epmc --workers 4
+    python -m bench.rx_round2 extract --source iu --workers 2 [--limit N]
+    python -m bench.rx_round2 extract --source epmc --workers 2 [--epmc-scope chest-test|chest|all]
+    python -m bench.rx_round2 counts --source iu
 
-Split (documented in docs/benchmarks/rx_round2_log.md, never changed after tuning started):
-  * IU: study id (Record.group)  -> sha1 % 10 < 7 = dev, else test
-  * Europe PMC: article (Record.group = PMCID) -> same rule (external weak check; never used for tuning thresholds)
-The cache stores, per image, the untagged `analyze_image` output (view/region/measurements/scores) plus the
-working-resolution masks and image, so rules can be redesigned offline without re-running the networks.
+Data discipline (bench/splits.json is FROZEN and authoritative; this module never defines its own split):
+  * IU X-ray is DEV ONLY (TorchXRayVision 'all' was trained on OpenI = IU -> leakage). There is no "IU test". Honest
+    estimates inside IU = cross-validation BY STUDY: fold = sha1(study group) % 5 (`cv_fold`). Report as
+    "IU dev, validação cruzada por estudo" with the optimism caveat.
+  * Europe PMC (`europepmc_rx`): split via `bench.splits.split_of` once registered in splits.json (orchestrator patch
+    docs/planning/patches/B_splits_europepmc.patch: patient_hash over ^(PMC\\d+), 70% dev). Until then the same
+    function `bench.splits.hash_bucket` is applied with the proposed config and rows carry `split_pending=True`.
+    Weak labels (captions): only ever a descriptive external check, never used to fit anything.
+The cache stores, per image, the untagged output (view/region/measurements/scores/quality/findings) plus the
+working-resolution masks and image (`load_npz`) so rules can be redesigned offline without re-running the networks.
 Data stays in data/bench/rx_round2 (git-ignored).
 """
 from __future__ import annotations
@@ -20,7 +26,7 @@ import random
 import sys
 import time
 import traceback
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Optional
@@ -31,15 +37,34 @@ BACKEND = Path(__file__).resolve().parents[1]
 if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
+from bench import splits as SPLITS  # noqa: E402
 from bench.rx_bench import _init_worker, cache_dir, caption_hints, caption_labels, data_root, load_gray, text_labels  # noqa: E402
 
 WORK = 384          # cached mask/image resolution (longest side)
+N_FOLDS = 5
 IU_TARGET_LABELS = ("rx.pleural_effusion", "rx.costophrenic_blunting", "rx.pneumothorax", "rx.consolidation",
                     "rx.hemidiaphragm_elevation", "rx.cardiomegaly", "rx.atelectasis", "rx.pulmonary_congestion")
+N_NORMAL = 600
+N_OTHER = 300
+# proposed registration (pending orchestrator patch); used only while europepmc_rx is absent from splits.json
+EPMC_PROPOSED = {"method": "patient_hash", "patient_key_regex": r"^(PMC\d+)", "dev_pct": 70}
 
 
-def split_of(group: str) -> str:
-    return "dev" if int(hashlib.sha1(group.encode()).hexdigest(), 16) % 10 < 7 else "test"
+def cv_fold(group: str, k: int = N_FOLDS) -> int:
+    """Cross-validation fold of an IU study (all images of a study share it). Not a dev/test split."""
+    return int(hashlib.sha1(group.encode()).hexdigest(), 16) % k
+
+
+def split_for(src: str, rid: str) -> tuple[str, bool]:
+    """(split, pending) from the frozen splits.json; europepmc_rx falls back to the proposed config until registered."""
+    if src in SPLITS.load_splits()["sources"]:
+        return SPLITS.split_of(src, rid), False
+    if src == "europepmc_rx":
+        import re
+        m = re.match(EPMC_PROPOSED["patient_key_regex"], rid)
+        key = m.group(1) if m else rid
+        return ("dev" if SPLITS.hash_bucket(key) < EPMC_PROPOSED["dev_pct"] else "test"), True
+    raise KeyError(f"{src} not registered in bench/splits.json")
 
 
 def r2_dir() -> Path:
@@ -66,7 +91,8 @@ def _small(a: np.ndarray, shape) -> np.ndarray:
 
 
 def run_extract(task: dict) -> dict:
-    out = {k: task[k] for k in ("key", "source", "id", "group", "split", "labels", "raw_labels", "gt_view", "hints")}
+    out = {k: task[k] for k in ("key", "source", "id", "group", "split", "split_pending", "fold", "labels",
+                                "raw_labels", "gt_view", "hints")}
     try:
         import base64
         import io
@@ -74,9 +100,11 @@ def run_extract(task: dict) -> dict:
         from app.rx import analyze_image, study_findings
         img = load_gray(Path(task["root"]) / task["path"], 1024)
         t0 = time.perf_counter()
-        a = analyze_image(img, task["id"], None, use_model=True)
+        a = analyze_image(img, task["id"], None, use_model=True)       # untagged: what a PNG/JPG upload gets
         out["t"] = round(time.perf_counter() - t0, 2)
         out.update(view=a.view.value, region=a.region.value, scores=a.model_scores, quality=a.quality,
+                   out_of_scope=bool(getattr(a, "out_of_scope", False)),
+                   region_uncertain=bool(getattr(a, "region_uncertain", False)),
                    meas={m.key: m.value for m in a.measurements},
                    structs={s.key: s.origin for s in a.structures},
                    findings=[{"code": f.code, "severity": f.severity} for f in study_findings([a])])
@@ -109,7 +137,20 @@ def load_npz(row: dict) -> dict:
     return out
 
 
-def build_extract_tasks(source: str, limit: Optional[int], seed: int = 0) -> list[dict]:
+def _iu_sample(gl: list, seed: int) -> list:
+    """Enriched fixed IU sample (sens/spec are prevalence-free): every study with a target label, then N_NORMAL
+    rx.normal studies and N_OTHER other-abnormal studies, in the fixed shuffled order."""
+    def raw(rs):
+        return {l for r in rs for l in (r.labels or [])}
+    pos = [g for g in gl if raw(g[1]) & set(IU_TARGET_LABELS)]
+    nor = [g for g in gl if "rx.normal" in raw(g[1]) and not raw(g[1]) & set(IU_TARGET_LABELS)][:N_NORMAL]
+    oth = [g for g in gl if raw(g[1]) and not raw(g[1]) & (set(IU_TARGET_LABELS) | {"rx.normal"})][:N_OTHER]
+    out = pos + nor + oth
+    random.Random(seed + 1).shuffle(out)
+    return out
+
+
+def build_extract_tasks(source: str, limit: Optional[int], seed: int = 0, epmc_scope: str = "chest-test") -> list[dict]:
     from medlens_data import read_manifest
     src = {"iu": "iu_xray", "epmc": "europepmc_rx"}[source]
     root = data_root() / src
@@ -122,23 +163,16 @@ def build_extract_tasks(source: str, limit: Optional[int], seed: int = 0) -> lis
     gl = sorted(groups.items())
     random.Random(seed).shuffle(gl)
     if source == "iu":
-        # enriched sample (sens/spec are prevalence-free): every study with a target label, then 600 normal
-        # studies and 300 other-abnormal studies, in the fixed shuffled order
-        def raw(rs):
-            return {l for r in rs for l in (r.labels or [])}
-        pos = [g for g in gl if raw(g[1]) & set(IU_TARGET_LABELS)]
-        nor = [g for g in gl if "rx.normal" in raw(g[1])][:600]
-        oth = [g for g in gl if raw(g[1]) and not raw(g[1]) & (set(IU_TARGET_LABELS) | {"rx.normal"})][:300]
-        gl = pos + nor + oth
-        random.Random(seed + 1).shuffle(gl)
+        gl = _iu_sample(gl, seed)
     else:
-        # all non-chest figures (region accuracy) + 700 chest figures (weak external check of the alerts)
         def reg(rs):
             return (rs[0].extra or {}).get("region")
-        non = [g for g in gl if reg(g[1]) not in ("chest", None)]
-        che = [g for g in gl if reg(g[1]) == "chest"][:700]
-        gl = non + che
-        random.Random(seed + 1).shuffle(gl)
+        if epmc_scope == "all":
+            pass
+        else:
+            gl = [g for g in gl if reg(g[1]) == "chest"]
+            if epmc_scope == "chest-test":
+                gl = [g for g in gl if split_for(src, g[0])[0] == "test"]
     if limit:
         gl = gl[:limit]
     tasks = []
@@ -150,7 +184,9 @@ def build_extract_tasks(source: str, limit: Optional[int], seed: int = 0) -> lis
                 labs |= caption_labels(r.caption or "")
         rawl = sorted({l for r in rs for l in (r.labels or [])})
         for r in rs:
-            tasks.append({"key": f"{src}:{r.id}", "source": src, "id": r.id, "group": g, "split": split_of(g),
+            sp, pending = split_for(src, r.id)
+            tasks.append({"key": f"{src}:{r.id}", "source": src, "id": r.id, "group": g, "split": sp,
+                          "split_pending": pending, "fold": cv_fold(g) if source == "iu" else None,
                           "root": str(root), "path": r.path, "labels": sorted(labs), "raw_labels": rawl,
                           "gt_view": r.view,
                           "hints": ({**caption_hints(r.caption or "", r.view), "manifest_region": (r.extra or {}).get("region")}
@@ -159,7 +195,7 @@ def build_extract_tasks(source: str, limit: Optional[int], seed: int = 0) -> lis
     return tasks
 
 
-def load_rows(source: str) -> list[dict]:
+def load_rows(source: str, ok_only: bool = True) -> list[dict]:
     src = {"iu": "iu_xray", "epmc": "europepmc_rx"}[source]
     out = {}
     for p in sorted(r2_dir().glob(f"{src}*.jsonl")):
@@ -168,37 +204,61 @@ def load_rows(source: str) -> list[dict]:
                 d = json.loads(line)
             except Exception:
                 continue
-            if d.get("ok"):
-                out[d["key"]] = d
+            if d.get("ok") or not ok_only:
+                if d.get("ok") or d["key"] not in out:
+                    out[d["key"]] = d
     return list(out.values())
 
 
 def cmd_extract(args) -> int:
-    tasks = build_extract_tasks(args.source, args.limit)
+    tasks = build_extract_tasks(args.source, args.limit, epmc_scope=args.epmc_scope)
     src = tasks[0]["source"] if tasks else ""
-    done = {r["key"] for r in load_rows(args.source)}
+    done = {r["key"] for r in load_rows(args.source, ok_only=False)}
     todo = [t for t in tasks if t["key"] not in done]
     print(f"[extract {args.source}] {len(tasks)} images, {len(todo)} new", flush=True)
+    if not todo:
+        return 0
     outp = r2_dir() / f"{src}.{os.getpid()}.jsonl"
     t0 = time.time()
     with outp.open("a", encoding="utf-8") as f, ProcessPoolExecutor(args.workers, initializer=_init_worker) as ex:
         futs = [ex.submit(run_extract, t) for t in todo]
         for n, fu in enumerate(as_completed(futs), 1):
-            f.write(json.dumps(fu.result(), ensure_ascii=False) + "\n")
+            f.write(json.dumps(fu.result(), ensure_ascii=False, default=float) + "\n")
             f.flush()
             if n % 25 == 0:
                 print(f"  {n}/{len(todo)} {time.time() - t0:.0f}s", flush=True)
     return 0
 
 
+def cmd_counts(args) -> int:
+    tasks = build_extract_tasks(args.source, args.limit, epmc_scope=args.epmc_scope)
+    rows = {r["key"]: r for r in load_rows(args.source, ok_only=False)}
+    studies = defaultdict(list)
+    for t in tasks:
+        studies[t["group"]].append(t)
+    lab = Counter()
+    for g, ts in studies.items():
+        for l in set(ts[0]["raw_labels"]):
+            lab[l] += 1
+    ok = sum(1 for t in tasks if rows.get(t["key"], {}).get("ok"))
+    err = sum(1 for t in tasks if t["key"] in rows and not rows[t["key"]].get("ok"))
+    print(f"{args.source}: {len(studies)} studies / {len(tasks)} images; cached ok={ok} error={err} "
+          f"missing={len(tasks) - ok - err} (ok {100 * ok / max(1, len(tasks)):.1f}%)")
+    for l, n in lab.most_common():
+        print(f"  {l}: {n} studies")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    e = sub.add_parser("extract")
-    e.add_argument("--source", choices=["iu", "epmc"], required=True)
-    e.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2)))
-    e.add_argument("--limit", type=int, default=None, help="max studies/articles")
-    e.set_defaults(fn=cmd_extract)
+    for name, fn in (("extract", cmd_extract), ("counts", cmd_counts)):
+        e = sub.add_parser(name)
+        e.add_argument("--source", choices=["iu", "epmc"], required=True)
+        e.add_argument("--workers", type=int, default=2, help="shared machine: keep <= 2")
+        e.add_argument("--limit", type=int, default=None, help="max studies/articles")
+        e.add_argument("--epmc-scope", choices=["chest-test", "chest", "all"], default="chest-test")
+        e.set_defaults(fn=fn)
     args = ap.parse_args(argv)
     return args.fn(args)
 

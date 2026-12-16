@@ -80,6 +80,11 @@ def build(stl_dir: Path) -> dict[str, np.ndarray]:
                 print("falta", f.name)
                 continue
             acc |= _vox(trimesh.load(f))
+        mid = int((0 - X0) / VOX)   # alguns FMA de cartilagem costal (7875, 8248) vêm bilaterais: recorta pela linha média
+        if key == "ribs_right":
+            acc[:, mid:, :] = False
+        if key == "ribs_left":
+            acc[:, :mid, :] = False
         if key in ("heart", "right_lung", "left_lung"):
             acc = ndi.binary_closing(acc, iterations=2)
             acc = ndi.binary_fill_holes(acc)

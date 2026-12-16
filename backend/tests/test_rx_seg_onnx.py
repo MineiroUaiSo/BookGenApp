@@ -143,3 +143,17 @@ def test_session_is_cached(tmp_path, monkeypatch):
     a = next(iter(seg_onnx._state.values()))
     seg_onnx.segment_frontal(frontal_image())
     assert next(iter(seg_onnx._state.values())) is a and len(seg_onnx._state) == 1
+
+
+def test_unreliable_structures_hidden_by_default(tmp_path, monkeypatch):
+    p = _frontal(tmp_path, monkeypatch)
+    card = p.with_name(p.stem + ".model_card.json")
+    d = json.loads(card.read_text())
+    d["default_hidden"] = ["right_clavicle", "left_clavicle"]
+    card.write_text(json.dumps(d))
+    monkeypatch.setenv("MEDLENS_RX_SEG_BACKEND", "onnx")
+    m = seg_onnx.segment_frontal(frontal_image())
+    assert m is not None and "right_clavicle" not in m and "heart" in m
+    assert seg_onnx.info("frontal")["hidden_unreliable"] == ["right_clavicle", "left_clavicle"]
+    monkeypatch.setenv("MEDLENS_RX_ONNX_SHOW_UNRELIABLE", "1")
+    assert "right_clavicle" in seg_onnx.segment_frontal(frontal_image())

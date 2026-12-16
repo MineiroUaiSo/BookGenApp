@@ -14,7 +14,7 @@ from .datasets import (Cache, LICENSES, assert_no_leak, check_side_convention, f
 
 
 def _cfg_hash(cfg: RunConfig) -> str:
-    keys = {k: getattr(cfg, k) for k in ("task", "img_size", "use_jsrt", "use_montgomery", "use_shenzhen", "use_paxray",
+    keys = {k: getattr(cfg, k) for k in ("task", "preset", "img_size", "use_jsrt", "use_montgomery", "use_shenzhen", "use_paxray",
                                          "paxray_max_volumes", "val_fraction_pct", "seed")}
     return hashlib.md5(json.dumps(keys, sort_keys=True).encode()).hexdigest()[:10]
 
@@ -24,7 +24,7 @@ def prepare_data(cfg: RunConfig, work: Path, log: Callable = print) -> tuple[Cac
     Cache (.npz) e reaproveitado entre execucoes (pasta `work/cache`)."""
     work = Path(work)
     if cfg.smoke:
-        c = synthetic_cache(cfg.task, cfg.img_size, seed=cfg.seed)
+        c = synthetic_cache(cfg.task, cfg.img_size, seed=cfg.seed, preset=cfg.preset)
         return c, _sources(c, {"synthetic": {"license": LICENSES["synthetic"]}}), None
     cpath = work / "cache" / f"{cfg.task}_{_cfg_hash(cfg)}.npz"
     infos: dict[str, dict] = {}
@@ -49,7 +49,7 @@ def prepare_data(cfg: RunConfig, work: Path, log: Callable = print) -> tuple[Cac
             log(f"  {names[s]}: {len(c)} imagens ({info['minors_excluded']} menores de 18 excluidos)")
         if pax:
             raw = root / "rx_masks_other" / "paxrayplusplus_raw"
-            c, info = paxray_cache(raw, cfg.task, 512, cfg.paxray_max_volumes, cfg.seed, cfg.val_fraction_pct, log=log)
+            c, info = paxray_cache(raw, cfg.task, 512, cfg.paxray_max_volumes, cfg.seed, cfg.val_fraction_pct, log=log, preset=cfg.preset)
             parts.append(c)
             infos["paxray_trainval"] = info
         cache = Cache.concat(parts)
@@ -107,7 +107,7 @@ def final_test(cfg: RunConfig, model, cache: Cache, run_dir: Path, work: Path, l
     parts = [("heldout_hash", cache, cache.select("test"))]
     if include_paxray and not cfg.smoke and cfg.task in ("frontal-nc", "perfil"):
         raw = Path(work) / "datasets" / "rx_masks_other" / "paxrayplusplus_raw"
-        pc, info = paxray_cache(raw, cfg.task, 512, 400, cfg.seed, split_name="test", fixed_split="test", log=log)
+        pc, info = paxray_cache(raw, cfg.task, 512, 400, cfg.seed, split_name="test", fixed_split="test", log=log, preset=cfg.preset)
         parts.append(("paxray_test_oficial", pc, pc.select("test")))
     report: dict = {}
     for name, c, idx in parts:

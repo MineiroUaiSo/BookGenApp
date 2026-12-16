@@ -12,7 +12,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from .config import DISCLAIMER, ONNX_NAMES, PREPROCESS, RunConfig
+from .config import DISCLAIMER, ONNX_NAMES, PREPROCESS, RELIABLE_MIN_DICE, UNAVAILABLE, RunConfig
 from .preprocess import normalize_percentile, resize_f32
 
 PARITY_MAX_ABS = 1e-3      # FP32: max|dprob| <= 1e-3
@@ -119,6 +119,21 @@ def val_inputs(cache, cfg: RunConfig, n: int = 20) -> np.ndarray:
     return np.stack(out)
 
 
+def reliability(channels: list[str], val_dice: dict) -> dict:
+    """Por estrutura: Dice de validacao, n e status. Dice < RELIABLE_MIN_DICE (ou sem validacao) = 'nao_confiavel'
+    -> entra em `default_hidden`: o backend (seg_onnx) nao mostra por padrao."""
+    out, hidden = {}, []
+    for c in channels:
+        v = val_dice.get(c)
+        d, n = (v[0], v[1]) if isinstance(v, (list, tuple)) and len(v) == 2 else (v, None)
+        ok = d is not None and d == d and d >= RELIABLE_MIN_DICE
+        out[c] = {"val_dice": None if d is None or d != d else round(float(d), 4), "n_val": n,
+                  "status": "confiavel" if ok else "nao_confiavel"}
+        if not ok:
+            hidden.append(c)
+    return {"structure_reliability": out, "default_hidden": hidden, "reliable_min_dice": RELIABLE_MIN_DICE}
+
+
 def model_card(cfg: RunConfig, onnx_path: Path, parity_res: dict, lat: dict, n_params: int, data_sources: list[dict],
                val_dice: dict, extra: Optional[dict] = None) -> dict:
     from . import __version__
@@ -132,7 +147,8 @@ def model_card(cfg: RunConfig, onnx_path: Path, parity_res: dict, lat: dict, n_p
                  "input": {"name": "image", "shape": [1, 1, cfg.img_size, cfg.img_size], "dtype": "float32"},
                  "output": {"name": "prob", "shape": [1, len(cfg.channels), cfg.img_size, cfg.img_size],
                             "semantics": "sigmoid por canal (estruturas se sobrepoem); limiar 0,5"}},
-        "channels": cfg.channels, "img_size": cfg.img_size, "preprocess": PREPROCESS,
+        "preset": cfg.preset, "channels": cfg.channels, "img_size": cfg.img_size,
+        "unavailable_structures": UNAVAILABLE, "preprocess": PREPROCESS,
         "side_convention": "esquerda da imagem = direita do paciente (right_* = direita do paciente)",
         "data_sources": data_sources,
         "splits": {"policy": "bench/splits.json (congelado); treino/val so do DEV; teste 1 vez no fim; PAX-Ray++ teste e IU nunca no treino",
@@ -150,6 +166,7 @@ def model_card(cfg: RunConfig, onnx_path: Path, parity_res: dict, lat: dict, n_p
         "disclaimer": DISCLAIMER,
         "smoke": bool(cfg.smoke),
     }
+    card.update(reliability(cfg.channels, val_dice))
     if cfg.smoke:
         card["disclaimer"] += " MODELO DE FUMACA (dados sinteticos, 2 epocas): so teste de pipeline, sem valor."
     if extra:

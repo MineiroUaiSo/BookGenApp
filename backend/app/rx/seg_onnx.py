@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 ENV_BACKEND = "MEDLENS_RX_SEG_BACKEND"
 ENV_FRONTAL = "MEDLENS_RX_ONNX_FRONTAL"
 ENV_PERFIL = ("MEDLENS_RX_ONNX_PERFIL", "MEDLENS_RX_ONNX_LATERAL")
+ENV_SHOW_UNRELIABLE = "MEDLENS_RX_ONNX_SHOW_UNRELIABLE"   # =1 mostra estruturas "nao confiaveis" (Dice de validacao < 0,5)
 DEFAULT_NAMES = {"frontal": "medlens_rx_frontal.onnx", "perfil": "medlens_rx_perfil.onnx"}
 REPO = Path(__file__).resolve().parents[3]
 
@@ -117,7 +118,16 @@ def info(kind: str) -> dict:
     m = _load(kind) if backend_enabled() else None
     return {"backend": backend(), "kind": kind, "loaded": m is not None,
             "sha256": m["sha256"][:12] if m else None, "version": (m["card"].get("version") if m else None),
-            "task": (m["card"].get("task") if m else None), "adult_only": True}
+            "task": (m["card"].get("task") if m else None), "preset": (m["card"].get("preset") if m else None),
+            "hidden_unreliable": (list(m["card"].get("default_hidden") or ()) if m else []), "adult_only": True}
+
+
+def _drop_hidden(m, masks: dict) -> dict:
+    """Estruturas marcadas `nao_confiavel` no model card (default_hidden) nao saem por padrao."""
+    if os.environ.get(ENV_SHOW_UNRELIABLE, "0").lower() in ("1", "true", "on", "yes"):
+        return masks
+    hide = set(m["card"].get("default_hidden") or ())
+    return {k: v for k, v in masks.items() if k not in hide}
 
 
 def _run(m, work: np.ndarray) -> Optional[np.ndarray]:
@@ -143,7 +153,7 @@ def segment_frontal(work: np.ndarray, *, pediatric: bool = False) -> Optional[di
         prob = _run(m, work)
         masks = m["P"].probs_to_masks(prob, work.shape, m["channels"])
         from . import seg_model
-        return masks if seg_model.masks_plausible(masks, work.shape) else None
+        return _drop_hidden(m, masks) if seg_model.masks_plausible(masks, work.shape) else None
     except Exception as e:
         log.warning("inferencia ONNX frontal falhou: %s", e)
         return None
@@ -171,6 +181,7 @@ def segment_lateral(work: np.ndarray, posterior: Optional[str] = None, *,
             post_right = posterior == "right"
         else:
             return None
+        masks = _drop_hidden(m, masks)
         masks["_posterior"] = np.array([1 if post_right else 0])
         masks["_estimativa"] = ()
         return masks

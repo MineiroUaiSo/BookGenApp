@@ -196,18 +196,19 @@ def load_best(cfg: RunConfig, run_dir: Path):
 
 
 # --------------------------------------------------------------------------- fumaca ponta a ponta
-def smoke_run(task: str, out_dir: str, log: Callable = print, epochs: int = 2, n_train: int = 8) -> dict:
+def smoke_run(task: str, out_dir: str, log: Callable = print, epochs: int = 2, n_train: int = 8,
+              preset: str = "basico") -> dict:
     """Sintetico, CPU: treino -> export ONNX -> paridade -> model card. Meta: < 3 min."""
     from . import export
     t0 = time.time()
-    cfg = smoke_config(task, str(out_dir), notebook=f"smoke_{task}")
+    cfg = smoke_config(task, str(out_dir), notebook=f"smoke_{task}", preset=preset)
     cfg.epochs = epochs
     import importlib.util
     if importlib.util.find_spec("segmentation_models_pytorch") is None:      # sem smp: U-Net minima propria
         cfg.arch = "tiny"
     run_dir = Path(out_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
-    cache = synthetic_cache(task, cfg.img_size, n_train=n_train, n_val=4, n_test=2, seed=cfg.seed)
+    cache = synthetic_cache(task, cfg.img_size, n_train=n_train, n_val=4, n_test=2, seed=cfg.seed, preset=preset)
     res = train(cfg, cache, run_dir, log=log)
     model, _ = load_best(cfg, run_dir)
     ex = export.export_all(cfg, model, cache, run_dir, log=log, data_sources=[{
@@ -221,8 +222,9 @@ if __name__ == "__main__":  # pragma: no cover
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--task", default="frontal-nc", choices=["frontal-open", "frontal-nc", "perfil"])
     ap.add_argument("--out", default="medlens_smoke_run")
+    ap.add_argument("--preset", default="basico", choices=["basico", "estendido"])
     a = ap.parse_args()
     if not a.smoke:
         sys.exit("so --smoke e suportado via CLI; o treino real roda pelos notebooks (notebooks/README.md)")
-    r = smoke_run(a.task, a.out)
+    r = smoke_run(a.task, a.out, preset=a.preset)
     print(json.dumps({k: v for k, v in r.items() if k != "export"}, indent=1), json.dumps(r["export"].get("parity", {})))

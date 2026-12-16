@@ -14,11 +14,51 @@ PERFIL = ["heart", "spine", "sternum", "trachea", "aorta", "lung_field", "diaphr
 FLIP_SWAP = {"right_lung": "left_lung", "left_lung": "right_lung",
              "right_clavicle": "left_clavicle", "left_clavicle": "right_clavicle"}
 
-# canais do PAX-Ray++ (labels.csv do Zenodo 23627483) -> nossos canais
-PAX_FRONTAL = {"right_lung": 135, "left_lung": 136, "heart": 121, "right_clavicle": 32, "left_clavicle": 31,
-               "trachea": 154, "aorta": 127, "spine": 0, "diaphragm": 105}
-PAX_PERFIL = {"heart": 121, "spine": 0, "sternum": 29, "trachea": 154, "aorta": 127, "lung_field": 134,
-              "diaphragm": 105}
+# --------------------------------------------------------------------------- presets de estruturas
+# "basico" = alvos originais; "estendido" = + tudo o que o PAX-Ray++/CXAS (mesmas 159 classes) fornece e mapeia para o app.
+EXTRA = {
+    "frontal-nc": ["aorta_arch", "aorta_ascending", "aorta_descending", "tracheal_bifurcation", "pulmonary_artery",
+                   "cardiomediastinum", "esophagus", "sternum", "ribs_left", "ribs_right", "left_scapula", "right_scapula",
+                   "left_diaphragm", "right_diaphragm"],
+    "perfil": ["aorta_arch", "aorta_ascending", "aorta_descending", "tracheal_bifurcation", "pulmonary_artery",
+               "cardiomediastinum", "esophagus", "thoracic_spine", "ribs"],
+}
+PRESETS = ("basico", "estendido")
+
+# chave nossa -> regex (sobre `name` de labels.csv do PAX-Ray++/Zenodo 23627483; classes identicas as do CXAS).
+# Classes finas sao FUNDIDAS (uniao) quando o regex casa varias (costelas por lado; aorta total ja e a uniao no dataset).
+_RIB = r"(?:anterior |posterior )?\d+(?:st|nd|rd|th) rib"
+PAX_NAMES = {
+    "right_lung": r"right lung", "left_lung": r"left lung", "lung_field": r"lung", "heart": r"heart",
+    "right_clavicle": r"clavicle right", "left_clavicle": r"clavicle left",
+    "trachea": r"trachea", "tracheal_bifurcation": r"tracheal bifurcation",
+    "aorta": r"aorta", "aorta_arch": r"aortic arch", "aorta_ascending": r"ascending aorta",
+    "aorta_descending": r"descending aorta", "pulmonary_artery": r"pulmonary artery",
+    "spine": r"spine", "thoracic_spine": r"thoracic spine", "sternum": r"sternum",
+    "diaphragm": r"diaphragm", "left_diaphragm": r"left hemidiaphragm", "right_diaphragm": r"right hemidiaphragm",
+    "cardiomediastinum": r"cardiomediastinum", "esophagus": r"esophagus",
+    "left_scapula": r"scapula left", "right_scapula": r"scapula right",
+    "ribs_left": _RIB + r" left", "ribs_right": _RIB + r" right", "ribs": _RIB + r"|12th rib",
+}
+# o que NAO existe nas classes do PAX-Ray++/CXAS (nao e treinavel aqui) e de onde viria
+UNAVAILABLE = {
+    "main_bronchi": "sem classe propria no PAX-Ray++/CXAS (so 'tracheal bifurcation')",
+    "carina_point": "ponto: vem do LandmarkDetector do CXAS (cmseibold/cxr-landmarks), nao desta segmentacao; a regiao 'tracheal_bifurcation' e o substituto",
+    "hilum": "sem mascara no PAX-Ray++; so landmarks do CXAS (PSPNet ChestX-Det tem 'hilus' no frontal)",
+    "pulmonary_vessels": "so 'pulmonary artery' (tronco/centrais) e veia cava inferior; vasos perifericos nao tem rotulo",
+    "humerus": "classe existe no label_mapper do CXAS mas nao e uma das 159 do PAX-Ray++ usadas no treino",
+}
+RELIABLE_MIN_DICE = 0.5   # Dice de validacao < 0,5 -> "nao confiavel": o backend nao mostra por padrao
+
+
+def channels_for(task: str, preset: str = "basico") -> list[str]:
+    base = list(TASKS[task])
+    if preset == "basico":
+        return base
+    if preset != "estendido":
+        raise ValueError(f"preset desconhecido: {preset} (use {PRESETS})")
+    return base + [c for c in EXTRA.get(task, []) if c not in base]
+
 
 # canais por tarefa
 TASKS = {
@@ -40,6 +80,7 @@ DISCLAIMER = ("Modelo treinado em ADULTOS. NAO validado em criancas: nao usar em
 @dataclass
 class RunConfig:
     task: str = "frontal-nc"             # frontal-open | frontal-nc | perfil
+    preset: str = "basico"               # basico | estendido (ver EXTRA; frontal-open so tem basico)
     notebook: str = "MedLens_RX_01_segmentacao_frontal"
     arch: str = "unet-mnv3"              # unet-mnv3 | unet-effnet-lite | tiny
     encoder_weights: Optional[str] = "imagenet"   # None em fumaca/offline
@@ -70,14 +111,14 @@ class RunConfig:
 
     @property
     def channels(self) -> list[str]:
-        return list(TASKS[self.task])
+        return channels_for(self.task, self.preset)
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
-def smoke_config(task: str, run_root: str, notebook: str = "smoke") -> RunConfig:
+def smoke_config(task: str, run_root: str, notebook: str = "smoke", preset: str = "basico") -> RunConfig:
     """Fumaca: CPU, dados sinteticos, 1-2 epocas, imagem pequena (< 3 min incl. export + paridade)."""
-    return RunConfig(task=task, notebook=notebook, arch="unet-mnv3", encoder_weights=None, img_size=128, epochs=2,
+    return RunConfig(task=task, preset=preset, notebook=notebook, arch="unet-mnv3", encoder_weights=None, img_size=128, epochs=2,
                      batch_size=4, num_workers=0, amp=False, smoke=True, warmup_epochs=0, run_root=run_root,
                      use_jsrt=False, use_montgomery=False, use_shenzhen=False, use_paxray=False)
