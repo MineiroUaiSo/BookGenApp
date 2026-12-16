@@ -24,6 +24,8 @@ dependencies = [
 [project.optional-dependencies]
 ecg = ["neurokit2", "wfdb"]
 rx = ["torch", "torchvision", "torchxrayvision"]
+rx-onnx = ["onnxruntime>=1.17"]
+train = ["torch", "torchvision", "segmentation-models-pytorch", "onnx", "onnxruntime>=1.17", "opencv-python-headless"]
 recon = ["trimesh"]
 ai = ["anthropic", "matplotlib"]
 all = ["medlens[ecg,rx,recon,ai,dicom-compressed]"]
@@ -32,7 +34,7 @@ heic = ["pillow-heif"]
 dev = ["pytest", "httpx"]
 
 [tool.setuptools.packages.find]
-include = ["app*", "medlens_data*", "bench*"]
+include = ["app*", "medlens_data*", "bench*", "train_rx*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

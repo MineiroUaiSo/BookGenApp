@@ -1,0 +1,129 @@
+diff --git a/backend/app/api/health.py b/backend/app/api/health.py
+index 9e684b7..eec3a84 100644
+--- a/backend/app/api/health.py
++++ b/backend/app/api/health.py
+@@ -95,4 +95,11 @@ def health():
+         ai = False
+     models = component_status()
+     degraded = sorted(k for k, v in models.items() if v != "ok")
+-    return {"status": "ok", "ai_available": ai, "models": models, "degraded": degraded}
++    seg = {"frontal": {}, "perfil": {}}
++    try:
++        from app.rx import seg_onnx
++
++        seg = {k: seg_onnx.info(k) for k in ("frontal", "perfil")}   # backend pedido + sha/versao do modelo ONNX (se carregado)
++    except Exception:
++        pass
++    return {"status": "ok", "ai_available": ai, "models": models, "degraded": degraded, "seg_backend": seg}
+diff --git a/backend/app/rx/analyze.py b/backend/app/rx/analyze.py
+index c571467..ba66fc2 100644
+--- a/backend/app/rx/analyze.py
++++ b/backend/app/rx/analyze.py
+@@ -9,7 +9,7 @@ from skimage.measure import label
+ 
+ from ..dicom.burned_text import BurnedTextResult, burned_in_tag, scrub as scrub_burned_text, scrub_enabled
+ from ..schemas import BodyRegion, RXImageAnalysis, RXMeasurement, RXView, Structure
+-from . import measure, seg_cxas, seg_heuristic as H, seg_model, view as V
++from . import measure, seg_cxas, seg_heuristic as H, seg_model, seg_onnx, view as V
+ from .calibration import calibrate_scores
+ from .scope import check_scope
+ from .seg_lateral import marcar_estimativas
+@@ -21,6 +21,7 @@ HEUR_CONF = {"right_lung": .25, "left_lung": .25, "lung_field": .25, "heart": .2
+              "right_diaphragm": .2, "left_diaphragm": .2, "diaphragm": .2, "sternum": .1, "bowel_gas": .2,
+              "pelvis_bones": .15, "bones": .15}
+ MODEL_CONF = 0.75
++ONNX_CONF = {"frontal": 0.65, "lateral": 0.5}   # modelos ONNX do lote G (adultos; perfil treinado em dado sintetico)
+ CXAS_CONF = 0.7   # CXAS (opt-in, MEDLENS_RX_CXAS=1): research model, see docs/benchmarks/trilha_r2_cxas_log.md
+ # heuristic heart mask is a crude inter-lung gap box: on normal films it gave CTR 0.64-0.87 (model: 0.46-0.52).
+ # Outside this window the heuristic CTR is not shown as a measurement (downgraded to "não confiável").
+@@ -109,15 +110,16 @@ def _spacing(ds: Any, H_: int, W_: int) -> Optional[tuple[float, float]]:
+     return None
+ 
+ 
+-def _structures(masks, full_shape, scale, spacing, origin, order=None) -> list[Structure]:
++def _structures(masks, full_shape, scale, spacing, origin, order=None, conf=None) -> list[Structure]:
+     out = []
+     keys = order or [k for k in masks if not k.startswith("_")]
+     for k in keys:
+         m = masks.get(k)
+         if m is None or k.startswith("_"):
+             continue
+-        conf = MODEL_CONF if origin == "model" else CXAS_CONF if origin == "cxas" else HEUR_CONF.get(k, 0.3)
+-        st = build_structure(k, m, full_shape, scale, spacing, conf, origin)
++        c = conf if conf is not None else (MODEL_CONF if origin == "model" else CXAS_CONF if origin == "cxas"
++                                           else HEUR_CONF.get(k, 0.3))
++        st = build_structure(k, m, full_shape, scale, spacing, c, origin)
+         if st is not None:
+             out.append(st)
+     return out
+@@ -218,16 +220,23 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
+     elif kind == "chest_frontal":
+         masks = None
+         origin = "heuristic"
+-        if allow_model:
+-            masks = seg_model.segment_chest_model(work, info.get("prob"), True)
++        onnx_front = None
++        if allow_model:      # use_model=False (modo pediatrico do oneshot) NUNCA chega aqui: ONNX so em adultos
++            masks = seg_onnx.segment_frontal(work, pediatric=False)   # None enquanto MEDLENS_RX_SEG_BACKEND=pspnet (padrao)
+             if masks is not None:
+-                origin = "model"
++                origin, onnx_front = "model", seg_onnx.info("frontal")
++            else:
++                masks = seg_model.segment_chest_model(work, info.get("prob"), True)
++                if masks is not None:
++                    origin = "model"
+         if masks is None:
+             masks = H.segment_chest_frontal(s, info.get("lungs"))
+         if masks is None:
+             seg_desc = "segmentação indisponível (campos pulmonares não identificados)"
+         else:
+-            seg_desc = ("PSPNet ChestX-Det (torchxrayvision)" if origin == "model"
++            seg_desc = ((f"ONNX MedLens ({onnx_front['task']} {onnx_front['version']}, sha {onnx_front['sha256']}); "
++                         "treinado em adultos, não validado em crianças") if onnx_front else
++                        "PSPNet ChestX-Det (torchxrayvision)" if origin == "model"
+                         else "heurística clássica (limiar/morfologia/ridge) — baixa confiança")
+             if info["source"] == "heurística" or view is None:
+                 pass
+@@ -240,7 +249,8 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
+                     notes.append("escápulas projetadas sobre os campos pulmonares: provável incidência AP")
+             masks = canvas_masks(masks)
+             s_full = to_canvas(s)
+-            structures = _structures(masks, full, scale, spacing, origin, _ORDER)
++            structures = _structures(masks, full, scale, spacing, origin, _ORDER,
++                                     conf=ONNX_CONF["frontal"] if onnx_front else None)
+             measurements, ex = measure.measure_frontal(masks, conv, view.value, origin=origin)
+             if origin == "heuristic":
+                 measurements = _distrust_heuristic_ctr(measurements, ex, quality)
+@@ -256,14 +266,26 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
+             scores = seg_model.pathology_scores(work, True)
+     elif kind == "chest_lateral":
+         hint = seg_model.lung_field_from_probs(info["prob"], s.shape) if info.get("prob") is not None else None
+-        masks = H.segment_chest_lateral(s, V.posterior_side_from_tags(ds), hint)
++        onnx_lat = None
++        masks = seg_onnx.segment_lateral(work, V.posterior_side_from_tags(ds), pediatric=False) if allow_model else None
++        if masks is not None:
++            onnx_lat = seg_onnx.info("perfil")
++        else:
++            masks = H.segment_chest_lateral(s, V.posterior_side_from_tags(ds), hint)
+         if masks is not None:
+             masks = canvas_masks(masks)
+-            seg_desc = ("campo pulmonar/diafragma por sinal de imagem (PSPNet como guia) + priors anatômicos (perfil) — baixa confiança" if hint is not None
+-                        else "campo pulmonar/diafragma por sinal de imagem + priors anatômicos (perfil) — baixa confiança")
+-            structures = _structures(masks, full, scale, spacing, "heuristic", _ORDER)
+-            marcar_estimativas(structures, masks.get("_estimativa", ()))
+-            quality["confiabilidade"] = HEUR_WARN
++            if onnx_lat:
++                seg_desc = (f"ONNX MedLens perfil ({onnx_lat['version']}, sha {onnx_lat['sha256']}); treinado em adultos "
++                            "(dado sintético de TC), não validado em crianças — confirme visualmente")
++                # estruturas de modelo perdem a marca "estimativa"; as que o modelo não produziu simplesmente não saem
++                structures = _structures(masks, full, scale, spacing, "model", _ORDER, conf=ONNX_CONF["lateral"])
++                quality["confiabilidade"] = "Segmentação do perfil por modelo ONNX (não validado em radiografia real): confira."
++            else:
++                seg_desc = ("campo pulmonar/diafragma por sinal de imagem (PSPNet como guia) + priors anatômicos (perfil) — baixa confiança" if hint is not None
++                            else "campo pulmonar/diafragma por sinal de imagem + priors anatômicos (perfil) — baixa confiança")
++                structures = _structures(masks, full, scale, spacing, "heuristic", _ORDER)
++                marcar_estimativas(structures, masks.get("_estimativa", ()))
++                quality["confiabilidade"] = HEUR_WARN
+             post = "direita" if int(masks["_posterior"][0]) == 1 else "esquerda"
+             quality["orientação"] = f"coluna à {post} da imagem (estimada)"
+     elif kind == "abdomen":
