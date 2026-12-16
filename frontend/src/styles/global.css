@@ -100,14 +100,14 @@ button { cursor: pointer; }
 .legend-global { display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; align-items: center; padding: .5rem .6rem; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-2); margin-bottom: .5rem; }
 .lg-field { display: inline-flex; align-items: center; gap: .45rem; font-size: .88rem; min-height: 44px; flex-wrap: wrap; }
 .lg-val { font-variant-numeric: tabular-nums; color: var(--fg-dim); font-size: .8rem; min-width: 3.2ch; }
-.lg-field input[type=range] { width: 140px; accent-color: var(--accent); }
+.lg-field input[type=range] { width: 120px; accent-color: var(--accent); }
 .lg-field select { min-height: 40px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 0 .4rem; }
 .lg-check { display: inline-flex; align-items: center; gap: .4rem; font-size: .88rem; min-height: 44px; }
 .legend-actions { margin-bottom: .5rem; }
 .legend-actions .hint { margin: 0; font-size: .82rem; color: var(--fg-dim); }
 .legend-group > header { justify-content: flex-start; flex-wrap: wrap; }
 .lg-gname { flex: 1 1 auto; }
-.lg-gop { display: inline-flex; align-items: center; gap: .35rem; font-weight: 400; }
+.lg-gop { margin-left: auto; display: inline-flex; align-items: center; gap: .35rem; font-weight: 400; }
 .lg-gop input[type=range] { width: 110px; accent-color: var(--accent); }
 .icon-btn { display: inline-grid; place-items: center; min-width: 40px; min-height: 40px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-2); color: var(--fg); cursor: pointer; padding: 0; }
 .icon-btn[aria-pressed="false"] { color: var(--fg-dim); background: transparent; }
@@ -151,7 +151,7 @@ button { cursor: pointer; }
 .sep-panel canvas { width: 100%; aspect-ratio: 1 / 1; height: auto; display: block; background: #000; }
 .sep-panel.hover, .sep-panel:hover { border-color: var(--accent); }
 .sep-caption { display: flex; align-items: center; flex-wrap: wrap; gap: .3rem; padding: .3rem .45rem; font-size: .8rem; min-height: 44px; }
-.sep-label { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.sep-label { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
 table.meas { width: 100%; border-collapse: collapse; font-size: .9rem; }
 table.meas th, table.meas td { text-align: left; padding: .3rem .5rem; border-bottom: 1px solid var(--border); }
 table.meas tr.hl { background: var(--bg-3); }

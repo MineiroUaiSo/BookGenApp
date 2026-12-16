@@ -128,6 +128,8 @@ export default function ViewerPane(p: PaneProps) {
   };
 
   const onPointerDown = (e: React.PointerEvent) => {
+    // botões sobrepostos (zoom): sem captura/arrasto, senão o clique iria para o viewport e selecionaria a estrutura
+    if ((e.target as HTMLElement).closest?.("button")) return;
     drag.current = { x: e.clientX, y: e.clientY, px: pan.x, py: pan.y, moved: false };
     (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
   };
