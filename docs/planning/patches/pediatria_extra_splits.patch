@@ -1,0 +1,37 @@
+--- a/backend/bench/splits.json
++++ b/backend/bench/splits.json
+@@ -82,6 +82,34 @@
+       "id_regex": "codetest-\\d{4}",
+       "test": "all",
+       "note": "CODE-test (Ribeiro 2020, 827 patients): FINAL external test, never used for tuning; run once with --i-know-this-is-the-final-external-test (marker data/bench/ecg/code_test.RUN). Prepared, not run."
++    },
++    "pediatria_rx": {
++      "modality": "RX",
++      "method": "patient_hash",
++      "id_regex": "(?:MCUCXR|CHNCXR)_\\d{4}_[01]",
++      "dev_pct": 70,
++      "patient_key_regex": "^((?:MCUCXR|CHNCXR)_\\d{4})",
++      "note": "Pediatric (<18 y) subset of Montgomery+Shenzhen (data/datasets/pediatria_rx). Same ids and same patient key as the montgomery/shenzhen entries => identical dev/test bucket (no new leakage). Evaluation-only set: 'test' ids (9 of 35) must never enter bench/tuning/*.json. MCUCXR_0264/0313/0316 are probably ONE patient: treat as test only if all three are test (see manifest extra.split_proposed)."
++    },
++    "pediatria_rx_nih": {
++      "modality": "RX",
++      "method": "dev_only",
++      "id_regex": "NIH_\\d{8}_\\d{3}",
++      "note": "NIH ChestX-ray14 paediatric subset (data/datasets/pediatria_rx_nih). DEV ONLY: the torchxrayvision PSPNet used by the app was trained on ChestX-Det (an NIH ChestX-ray14 subset) and xrv classifiers on NIH => leakage, never a test set."
++    },
++    "pediatria_rx_kermany": {
++      "modality": "RX",
++      "method": "patient_hash",
++      "id_regex": "KER_(?:train|test|val)_[A-Za-z0-9_-]+",
++      "dev_pct": 70,
++      "patient_key_regex": "^(KER_(?:train|test|val)_(?:person\\d+|(?:NORMAL2-)?IM-\\d+))",
++      "note": "Guangzhou/Kermany paediatric subset (data/datasets/pediatria_rx_kermany). Hash of the Kermany patient key; no per-image age (cohort 1-5 y)."
++    },
++    "pediatria_rx_epmc": {
++      "modality": "RX",
++      "method": "dev_only",
++      "id_regex": "PMC\\d+_[A-Za-z0-9_]+",
++      "note": "Europe PMC open-access journal figures of children (data/datasets/pediatria_rx_epmc): cropped/annotated figures, age from caption; dev/teaching only, never a test set."
+     }
+   },
+   "lists": {

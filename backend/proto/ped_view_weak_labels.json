@@ -1,0 +1,5 @@
+{"_nota": "Rótulos fracos de incidência lidos A OLHO nos marcadores gravados na imagem (cantos superiores), 2026-12-16. Montgomery: 'PA ERECT' em todos. Shenzhen: 'ap'/'pa'. Sem marcador legível: omitidos. Não é padrão-ouro; o manifest do conjunto diz 'PA' para todos (errado para as AP).",
+ "AP": ["CHNCXR_0075_0","CHNCXR_0076_0","CHNCXR_0178_0","CHNCXR_0228_0","CHNCXR_0297_0","CHNCXR_0115_0","CHNCXR_0169_0","CHNCXR_0074_0","CHNCXR_0303_0","CHNCXR_0155_0","CHNCXR_0313_0"],
+ "PA_shenzhen": ["CHNCXR_0265_0","CHNCXR_0598_1","CHNCXR_0306_0"],
+ "PA_montgomery": "todos os 17 (marcador 'PA ERECT')",
+ "sem_marcador_legivel": ["CHNCXR_0368_1","CHNCXR_0278_0","CHNCXR_0444_1","CHNCXR_0607_1"]}

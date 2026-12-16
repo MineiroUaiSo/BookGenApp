@@ -1,0 +1,29 @@
+# Hook proposto (NÃO aplicado): ICT pediátrico por faixa etária. Depende de RXView importado em findings.py (já importado?) e de o chamador preencher RXImageAnalysis.age_months.
+--- a/backend/app/schemas.py
++++ b/backend/app/schemas.py
+@@ -260,6 +260,7 @@
+     view: RXView
+     region: BodyRegion
+     image_png_b64: str                       # rendered 8-bit image used for overlays
++    age_months: Optional[float] = None       # pediatria: idade declarada (0..215); None = adulto/desconhecido
+     width: int
+     height: int
+     pixel_spacing_mm: Optional[list[float]] = None
+--- a/backend/app/rx/findings.py
++++ b/backend/app/rx/findings.py
+@@ -94,6 +94,15 @@
+     vname = img.view.value
+ 
+     ctr = _m(img, "cardiothoracic_ratio")
++    if ctr is not None and img.age_months is not None:
++        # pediatria (protótipo app/rx/pediatria): < 5 anos não emite ICT; corte por faixa etária e incidência
++        from .pediatria import age_bands as _AB
++        v = _AB.classify_ctr(float(ctr.value), img.age_months, img.view.value if img.view in (RXView.PA, RXView.AP) else None)
++        if v.emit and v.category == "aumento_possivel" and _ict_from_model(img):
++            out.append(Finding(code="rx.cardiomegaly", label="Sugere aumento da silhueta cardíaca para a idade",
++                               severity="borderline", evidence=v.notes, references=[REF_FELSON],
++                               confidence=_origin_conf(img, "heart", 0.6, 0.4) * 0.8))
++        ctr = None   # o ramo adulto (corte 0,50) não se aplica a crianças
+     if ctr is not None and _ict_from_model(img):   # ICT de segmentacao heuristica nao vira achado (R7)
+         v = float(ctr.value)
+         c = _origin_conf(img, "heart", 0.7, 0.45)

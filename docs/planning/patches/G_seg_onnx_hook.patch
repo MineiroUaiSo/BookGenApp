@@ -15,8 +15,29 @@ index 9e684b7..eec3a84 100644
 +    except Exception:
 +        pass
 +    return {"status": "ok", "ai_available": ai, "models": models, "degraded": degraded, "seg_backend": seg}
+diff --git a/backend/app/rx/_common.py b/backend/app/rx/_common.py
+index 84d947d..1af3be9 100644
+--- a/backend/app/rx/_common.py
++++ b/backend/app/rx/_common.py
+@@ -33,6 +33,16 @@ PALETTE: dict[str, tuple[str, str, str]] = {
+     "diaphragm": ("diafragma", "diaphragm", "#14b8a6"),
+     "right_diaphragm": ("hemidiafragma direito", "diaphragm", "#14b8a6"),
+     "left_diaphragm": ("hemidiafragma esquerdo", "diaphragm", "#2dd4bf"),
++    "aorta_arch": ("arco aórtico (botão)", "heart_vessels", "#fb923c"),
++    "aorta_ascending": ("aorta ascendente", "heart_vessels", "#fdba74"),
++    "aorta_descending": ("aorta descendente", "heart_vessels", "#ea580c"),
++    "pulmonary_artery": ("artéria pulmonar (tronco/centrais)", "heart_vessels", "#e11d48"),
++    "cardiomediastinum": ("cardiomediastino", "mediastinum", "#c084fc"),
++    "esophagus": ("esôfago", "mediastinum", "#84cc16"),
++    "tracheal_bifurcation": ("região da carina (bifurcação traqueal)", "airway", "#16a34a"),
++    "thoracic_spine": ("coluna torácica", "bone", "#ca8a04"),
++    "ribs_left": ("arcos costais esquerdos", "bone", "#d6d3d1"),
++    "ribs_right": ("arcos costais direitos", "bone", "#a8a29e"),
+     "bowel_gas": ("alças intestinais (gás)", "abdomen", "#fb923c"),
+     "pelvis_bones": ("ossos da pelve", "bone", "#e7e5e4"),
+     "bones": ("estruturas ósseas (limiar)", "bone", "#d4d4d8"),
 diff --git a/backend/app/rx/analyze.py b/backend/app/rx/analyze.py
-index c571467..ba66fc2 100644
+index c571467..eca3e9a 100644
 --- a/backend/app/rx/analyze.py
 +++ b/backend/app/rx/analyze.py
 @@ -9,7 +9,7 @@ from skimage.measure import label
@@ -56,7 +77,19 @@ index c571467..ba66fc2 100644
          if st is not None:
              out.append(st)
      return out
-@@ -218,16 +220,23 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
+@@ -141,7 +143,10 @@ def supported_structures(mode: str, view_class: str = "frontal") -> set[str]:
+ 
+ _ORDER = ["right_lung", "left_lung", "lung_field", "right_hilum", "left_hilum", "heart", "aorta", "mediastinum",
+           "trachea", "spine", "right_clavicle", "left_clavicle", "right_scapula", "left_scapula", "ribs", "sternum",
+-          "diaphragm", "right_diaphragm", "left_diaphragm", "bowel_gas", "pelvis_bones", "bones"]
++          "diaphragm", "right_diaphragm", "left_diaphragm", "bowel_gas", "pelvis_bones", "bones",
++          # estruturas extras do preset "estendido" (ONNX, lote G); so saem se o modelo as produz e sao confiaveis
++          "aorta_arch", "aorta_ascending", "aorta_descending", "pulmonary_artery", "cardiomediastinum", "esophagus",
++          "tracheal_bifurcation", "thoracic_spine", "ribs_left", "ribs_right"]
+ 
+ 
+ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, use_model: Optional[bool] = None,
+@@ -218,16 +223,23 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
      elif kind == "chest_frontal":
          masks = None
          origin = "heuristic"
@@ -84,7 +117,7 @@ index c571467..ba66fc2 100644
                          else "heurística clássica (limiar/morfologia/ridge) — baixa confiança")
              if info["source"] == "heurística" or view is None:
                  pass
-@@ -240,7 +249,8 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
+@@ -240,7 +252,8 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
                      notes.append("escápulas projetadas sobre os campos pulmonares: provável incidência AP")
              masks = canvas_masks(masks)
              s_full = to_canvas(s)
@@ -94,7 +127,7 @@ index c571467..ba66fc2 100644
              measurements, ex = measure.measure_frontal(masks, conv, view.value, origin=origin)
              if origin == "heuristic":
                  measurements = _distrust_heuristic_ctr(measurements, ex, quality)
-@@ -256,14 +266,26 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
+@@ -256,14 +269,26 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
              scores = seg_model.pathology_scores(work, True)
      elif kind == "chest_lateral":
          hint = seg_model.lung_field_from_probs(info["prob"], s.shape) if info.get("prob") is not None else None
