@@ -11,6 +11,12 @@ from PIL import Image
 from app.recon3d import reconstruct
 from app.schemas import BodyRegion, RXImageAnalysis, RXView, Structure
 
+@pytest.fixture(autouse=True)
+def _hibrido_off_por_padrao(monkeypatch):
+    # o híbrido (aorta do template) é padrão no app; aqui só os testes dele o ligam
+    monkeypatch.setenv("MEDLENS_RECON3D_HYBRID", "off")
+
+
 MM = 1.0  # mm por pixel (frontal e lateral)
 W = H = 300
 # elipsoides: (cx, cy, cz, rx, ry, rz)  x esq-dir, y cranio-caudal (linhas), z antero-posterior
@@ -292,3 +298,115 @@ def test_template_flag_on_falha_cai_no_visual_hull(monkeypatch):
     monkeypatch.setattr(proto_adapter, "reconstruct_template", _boom)
     f, l, _ = _build()
     assert "visual hull" in reconstruct(f, l)[2]
+
+
+# ---------------------------------------------------------------- híbrido: aorta do template (MEDLENS_RECON3D_HYBRID)
+def _fake_template(shift=(7.0, 3.0, -5.0), with_aorta=True):
+    """Template falso: pulmões iguais aos do hull deslocados por `shift`, mais uma aorta (cilindro)."""
+    def _fn(f, l):
+        base = reconstruct_hull_scene(f, l)
+        sc = trimesh.Scene()
+        for k, g in base.geometry.items():
+            if "lung" in k:
+                m = g.copy()
+                m.apply_translation(shift)
+                sc.add_geometry(m, node_name=k, geom_name=k)
+        meshes = []
+        if with_aorta:
+            a = trimesh.creation.cylinder(radius=8, height=120)
+            a.apply_translation(np.array(shift) + np.array([0.0, 30.0, 0.0]))
+            sc.add_geometry(a, node_name="aorta", geom_name="aorta")
+            from app.schemas import Recon3DMesh
+            meshes.append(Recon3DMesh(key="aorta", label="Aorta", color="#cc0000", volume_ml=1.0))
+        return sc.export(file_type="glb"), meshes, "template"
+    return _fn
+
+
+def reconstruct_hull_scene(f, l):
+    glb, _, _ = reconstruct(f, l)
+    return trimesh.load(io.BytesIO(glb), file_type="glb", force="scene")
+
+
+def _aorta_synthetic():
+    f, l, vols = _build()
+    k = "aorta"
+    ell = (-10, 120, 70, 12, 80, 12)
+    for a, ax in ((f, "f"), (l, "l")):
+        a.structures.append(Structure(key=k, label="Aorta", category="heart_vessels", color="#cc0000",
+                                      mask_png_b64=_enc(_proj_ell(ell, ax))))
+    return f, l
+
+
+def test_hibrido_troca_aorta_pelo_template_alinhado_aos_pulmoes(monkeypatch):
+    from app.recon3d import proto_adapter
+    f, l = _aorta_synthetic()
+    glb_h, out_h, _ = reconstruct(f, l)                     # hull puro (fixture: off)
+    sc_h = trimesh.load(io.BytesIO(glb_h), file_type="glb", force="scene")
+    monkeypatch.setenv("MEDLENS_RECON3D_HYBRID", "aorta")
+    monkeypatch.setattr(proto_adapter, "reconstruct_template", _fake_template())
+    glb, out, method = reconstruct(f, l)
+    sc = trimesh.load(io.BytesIO(glb), file_type="glb", force="scene")
+    assert set(sc.geometry) == set(sc_h.geometry)
+    # aorta virou o cilindro do template, alinhado: o deslocamento do template (shift) foi desfeito
+    ao = sc.geometry["aorta"]
+    assert abs(ao.bounds[1][1] - ao.bounds[0][1] - 120) < 3
+    ch = np.average([g.center_mass for k, g in sc_h.geometry.items() if "lung" in k], axis=0)
+    assert abs(ao.center_mass[0] - ch[0]) < 2 and abs(ao.center_mass[2] - ch[2]) < 2
+    # pulmões idênticos ao hull
+    assert np.allclose(sc.geometry["left_lung"].vertices, sc_h.geometry["left_lung"].vertices)
+    lab = {m.key: m.label for m in out}["aorta"]
+    assert "atlas BodyParts3D (CC BY-SA)" in lab
+    assert "Híbrido: aorta" in method and "visual hull" in method
+    assert {m.key: m.label for m in out_h}["aorta"] == "Aorta"
+
+
+def test_hibrido_mantem_textura(monkeypatch):
+    from app.recon3d import proto_adapter
+    f, l = _aorta_synthetic()
+    monkeypatch.setenv("MEDLENS_RECON3D_HYBRID", "aorta")
+    monkeypatch.setattr(proto_adapter, "reconstruct_template", _fake_template())
+    glb, _, _ = reconstruct(f, l)
+    assert "frontal" in _tex(glb)
+
+
+@pytest.mark.parametrize("modo", ["aorta", "aorta,spine", "1"])
+def test_hibrido_falha_do_template_cai_no_hull_puro(monkeypatch, modo):
+    from app.recon3d import proto_adapter
+    f, l = _aorta_synthetic()
+    ref = reconstruct(f, l)
+    def _boom(f, l):
+        raise FileNotFoundError("bp3d_thorax_template.npz")
+    monkeypatch.setenv("MEDLENS_RECON3D_HYBRID", modo)
+    monkeypatch.setattr(proto_adapter, "reconstruct_template", _boom)
+    glb, out, method = reconstruct(f, l)
+    assert [m.model_dump() for m in out] == [m.model_dump() for m in ref[1]]
+    assert method == ref[2] and "Híbrido" not in method
+
+
+def test_hibrido_off_nao_chama_o_template(monkeypatch):
+    from app.recon3d import proto_adapter
+    monkeypatch.setattr(proto_adapter, "reconstruct_template", lambda f, l: pytest.fail("template chamado"))
+    for v in ("off", "0", "false"):
+        monkeypatch.setenv("MEDLENS_RECON3D_HYBRID", v)
+        f, l = _aorta_synthetic()
+        assert "Híbrido" not in reconstruct(f, l)[2]
+
+
+def test_hibrido_padrao_e_aorta(monkeypatch):
+    from app.recon3d import _hybrid_keys
+    monkeypatch.delenv("MEDLENS_RECON3D_HYBRID", raising=False)
+    assert _hybrid_keys() == ["aorta"]
+    monkeypatch.setenv("MEDLENS_RECON3D_HYBRID", "spine, aorta")
+    assert _hybrid_keys() == ["aorta", "spine"]
+    monkeypatch.setenv("MEDLENS_RECON3D_HYBRID", "lixo")
+    assert _hybrid_keys() == []
+
+
+def test_hibrido_sem_npz_nao_quebra(monkeypatch, tmp_path):
+    from app.recon3d import proto_adapter, proto_template
+    monkeypatch.setattr(proto_adapter, "_TPL", None)
+    monkeypatch.setattr(proto_template, "DEFAULT_TEMPLATE", tmp_path / "nao_existe.npz")
+    monkeypatch.setattr(proto_template.Template.__init__, "__defaults__", (tmp_path / "nao_existe.npz",))
+    monkeypatch.setenv("MEDLENS_RECON3D_HYBRID", "aorta")
+    f, l = _aorta_synthetic()
+    assert "Híbrido" not in reconstruct(f, l)[2]

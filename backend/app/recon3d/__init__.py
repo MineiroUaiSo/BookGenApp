@@ -96,6 +96,67 @@ def _superellipse(u, v, n):
     return (np.abs(u) ** n + np.abs(v) ** n) <= 1.0
 
 
+_HYBRID_ALLOWED = ("aorta", "spine")
+_HYBRID_LABEL_NOTE = " (forma do atlas BodyParts3D (CC BY-SA) ajustada às silhuetas)"
+
+
+def _hybrid_keys() -> list[str]:
+    """Estruturas cuja malha vem do template BodyParts3D (híbrido). MEDLENS_RECON3D_HYBRID: padrão 'aorta';
+    'off' desliga; 'aorta,spine' opcional. Benchmark C4b: o template reduz o erro de volume da aorta de 105% para 32%."""
+    v = os.environ.get("MEDLENS_RECON3D_HYBRID", "aorta").strip().lower()
+    if v in ("off", "0", "false", "no", "none"):
+        return []
+    ks = [x.strip() for x in v.replace(";", ",").split(",")]
+    return [k for k in _HYBRID_ALLOWED if k in ks] or (["aorta"] if v in ("", "1", "true", "on") else [])
+
+
+def _lung_centroid(scene, keys=None):
+    ms = [g for k, g in scene.geometry.items() if _is_lung(k)]
+    if not ms:
+        return None
+    ws, cs = [], []
+    for m in ms:
+        w = abs(float(m.volume)) if m.is_volume else float(m.area)
+        ws.append(w)
+        cs.append(m.center_mass if m.is_volume else m.vertices.mean(0))
+    return np.average(np.asarray(cs), axis=0, weights=np.asarray(ws))
+
+
+def _apply_template_parts(scene, out: list, frontal: RXImageAnalysis, lateral: RXImageAnalysis, keys: list[str]) -> list[str]:
+    """Troca, na cena do hull, as malhas `keys` pelas do template BodyParts3D, transladadas para que o centróide
+    dos pulmões do template coincida com o do hull (mesma âncora da bancada C4b). Levanta exceção se algo falhar
+    (o chamador cai no hull puro)."""
+    from .proto_adapter import reconstruct_template
+    glb_t, meshes_t, _ = reconstruct_template(frontal, lateral)
+    sc_t = trimesh.load(io.BytesIO(glb_t), file_type="glb", force="scene")
+    c_h, c_t = _lung_centroid(scene), _lung_centroid(sc_t)
+    if c_h is None or c_t is None:
+        return []
+    shift = c_h - c_t
+    done = []
+    for k in keys:
+        g = sc_t.geometry.get(k)
+        if g is None or len(g.faces) == 0:
+            continue
+        mt = next((m for m in meshes_t if m.key == k), None)
+        g = g.copy()
+        g.apply_translation(shift)
+        old = scene.geometry.get(k)
+        idx = next((i for i, m in enumerate(out) if m.key == k), None)
+        if old is not None:
+            g.visual = old.visual.copy()
+            scene.delete_geometry(k)
+        scene.add_geometry(g, node_name=k, geom_name=k)
+        vol_ml = abs(float(g.volume)) / 1000.0 if g.is_volume else (mt.volume_ml if mt else 0.0)
+        if idx is not None:
+            o = out[idx]
+            out[idx] = o.model_copy(update={"label": o.label + _HYBRID_LABEL_NOTE, "volume_ml": round(vol_ml, 1)})
+        elif mt is not None:
+            out.append(mt.model_copy(update={"label": mt.label + _HYBRID_LABEL_NOTE}))
+        done.append({"aorta": "aorta", "spine": "coluna"}.get(k, k))
+    return done
+
+
 def reconstruct(frontal: RXImageAnalysis, lateral: RXImageAnalysis):
     # Opcional (ensino/pesquisa): deformação de template BodyParts3D (CC BY-SA 2.1 JP). Desligado por padrão.
     # Falha silenciosa -> visual hull abaixo. Requer backend/proto/data/bp3d_thorax_template.npz (ver README.md).
@@ -363,10 +424,21 @@ def reconstruct(frontal: RXImageAnalysis, lateral: RXImageAnalysis):
                 "col": [post_col + sgn * (cz_ - k) / s_l, sgn / s_l], "row": [a * row0 + b, -a / s_f_y]}
         meta["fonte"] = "pixels da radiografia já presente no estudo (projeção planar; nada é inventado)"
         scene.metadata["medlens_texture"] = meta
+    hybrid_keys = _hybrid_keys()
+    hybrid_done: list[str] = []
+    if hybrid_keys:
+        try:
+            hybrid_done = _apply_template_parts(scene, out, frontal, lateral, hybrid_keys)
+        except Exception:
+            hybrid_done = []   # falha silenciosa: hull puro
     glb = scene.export(file_type="glb")
     built = {m.key for m in out}
     dropped = [(F.get(k) or L[k])[0].label for k in keys if k not in built]
     method = _method_text(scale_src, reg, single, vox, no_lat, no_pa, orient, dropped)
+    if hybrid_done:
+        method += (" Híbrido: " + ", ".join(hybrid_done) + ": forma do atlas BodyParts3D (CC BY-SA 2.1 JP) ajustada às "
+                   "silhuetas da PA e do perfil, alinhada aos pulmões da reconstrução; as demais estruturas seguem "
+                   "o visual hull.")
     if tex_frontal and not tex_lateral:
         method += " Modo 'imagem real': imagem real só da PA (sem imagem do perfil para projetar)."
     elif tex_frontal:
