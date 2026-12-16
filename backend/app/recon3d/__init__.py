@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import io
+import os
 from typing import Optional
 
 import numpy as np
@@ -90,6 +91,16 @@ def _superellipse(u, v, n):
 
 
 def reconstruct(frontal: RXImageAnalysis, lateral: RXImageAnalysis):
+    # Opcional (ensino/pesquisa): deformação de template BodyParts3D (CC BY-SA 2.1 JP). Desligado por padrão.
+    # Falha silenciosa -> visual hull abaixo. Requer backend/proto/data/bp3d_thorax_template.npz (ver README.md).
+    if os.environ.get("MEDLENS_RECON3D_TEMPLATE", "").lower() in ("1", "true", "on"):
+        try:
+            from .proto_adapter import reconstruct_template
+            return reconstruct_template(frontal, lateral)
+        except Recon3DUnavailable:
+            raise
+        except Exception:
+            pass
     F = _masks(frontal)
     L = _masks(lateral)
     if not F and not L:

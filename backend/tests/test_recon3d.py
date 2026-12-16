@@ -231,3 +231,33 @@ def test_textura_so_pa_quando_nao_ha_perfil_com_imagem():
     tex = _tex(glb)
     assert "lateral" not in tex and "frontal" in tex
     assert "imagem real só da PA" in method
+
+
+# ---------------------------------------------------------------- template BodyParts3D atrás de flag (padrão off)
+def test_template_flag_off_nao_chama_o_template(monkeypatch):
+    from app.recon3d import proto_adapter
+
+    monkeypatch.delenv("MEDLENS_RECON3D_TEMPLATE", raising=False)
+    monkeypatch.setattr(proto_adapter, "reconstruct_template", lambda f, l: pytest.fail("template chamado sem flag"))
+    f, l, _ = _build()
+    assert "visual hull" in reconstruct(f, l)[2]
+
+
+def test_template_flag_on_usa_o_template(monkeypatch):
+    from app.recon3d import proto_adapter
+
+    monkeypatch.setenv("MEDLENS_RECON3D_TEMPLATE", "1")
+    monkeypatch.setattr(proto_adapter, "reconstruct_template", lambda f, l: (b"glb", [], "template"))
+    f, l, _ = _build()
+    assert reconstruct(f, l) == (b"glb", [], "template")
+
+
+def test_template_flag_on_falha_cai_no_visual_hull(monkeypatch):
+    from app.recon3d import proto_adapter
+
+    def _boom(f, l):
+        raise FileNotFoundError("bp3d_thorax_template.npz")
+    monkeypatch.setenv("MEDLENS_RECON3D_TEMPLATE", "1")
+    monkeypatch.setattr(proto_adapter, "reconstruct_template", _boom)
+    f, l, _ = _build()
+    assert "visual hull" in reconstruct(f, l)[2]
