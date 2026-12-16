@@ -133,8 +133,10 @@ def lateral_posterior(cx: Optional[dict[str, np.ndarray]]) -> Optional[str]:
 
 def thoracic_floor(cx: Optional[dict[str, np.ndarray]], lung_field: Optional[np.ndarray],
                    shape: tuple[int, int]) -> Optional[int]:
-    """Lowest row of the lung (posterior costophrenic recess ~ T12/L1, where the aorta crosses the diaphragm) in
-    `shape` coordinates: CXAS lungs when present (CT convention reaches the recess), else MedLens lung_field."""
+    """Row of the posterior costophrenic recess (~ T12/L1, where the aorta crosses the diaphragm) in `shape`
+    coordinates: lowest lung row on the SPINE side of the lung field (the MedLens field can leak down the anterior
+    abdominal wall, which must not lower the floor). Lung = CXAS lungs when present (the lateral model usually
+    returns them empty), else MedLens lung_field. None when there is no lung."""
     lungs = [cx[k] for k in ("left_lung", "right_lung") if cx and k in cx and cx[k].any()]
     if lungs:
         m = resize_mask(np.logical_or.reduce(lungs), shape)
@@ -142,6 +144,16 @@ def thoracic_floor(cx: Optional[dict[str, np.ndarray]], lung_field: Optional[np.
         m = resize_mask(lung_field, shape)
     else:
         return None
+    cols = np.nonzero(m.any(axis=0))[0]
+    sp = cx.get("spine") if cx else None
+    if sp is not None and sp.any() and len(cols):
+        sx = float(np.nonzero(resize_mask(sp, shape))[1].mean())
+        mid = 0.5 * (cols.min() + cols.max())
+        keep = cols[cols <= mid] if sx <= mid else cols[cols >= mid]
+        if len(keep):
+            sub = np.zeros_like(m)
+            sub[:, keep] = m[:, keep]
+            m = sub
     rows = np.nonzero(m.any(axis=1))[0]
     return int(rows.max()) if len(rows) else None
 
@@ -150,7 +162,9 @@ def lateral_masks(cx: Optional[dict[str, np.ndarray]], shape: tuple[int, int],
                   lung_field: Optional[np.ndarray] = None) -> dict[str, np.ndarray]:
     """CXAS masks that REPLACE the lateral priors (resized to `shape`). Needs heart AND spine (else {} -> caller
     keeps the heuristic). Spine/aorta are cut below the posterior recess (+2% of height): thoracic spine and
-    thoracic aorta only, which is what a chest lateral reports."""
+    thoracic aorta only, which is what a chest lateral reports (clearer than separate 'coluna lombar'/'aorta
+    abdominal' labels on a film that only partly shows them). Without a lung to locate the recess nothing is cut and
+    `_thoracic_floor` is absent."""
     if not cx or not all(k in cx and cx[k].any() for k in ("heart", "spine")):
         return {}
     floor = thoracic_floor(cx, lung_field, shape)
@@ -164,6 +178,8 @@ def lateral_masks(cx: Optional[dict[str, np.ndarray]], shape: tuple[int, int],
             m[min(shape[0], floor + int(0.02 * shape[0]) + 1):] = False
         if m.any():
             out[k] = m
+    if floor is not None:
+        out["_thoracic_floor"] = np.array([floor])
     return out
 
 

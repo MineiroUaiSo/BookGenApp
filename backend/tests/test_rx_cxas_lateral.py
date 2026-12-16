@@ -80,7 +80,7 @@ def test_lateral_posterior_discordante_ou_proximo_e_none():
 def test_lateral_masks_corta_coluna_e_aorta_no_recesso():
     cx = _cx_lateral(100, 100, True)
     out = seg_cxas.lateral_masks(cx, (200, 200))
-    assert set(out) == set(seg_cxas.LATERAL_REPLACE)
+    assert set(out) == set(seg_cxas.LATERAL_REPLACE) | {"_thoracic_floor"}
     floor = 2 * 80 - 1                                            # base do pulmão do CXAS (y=0.80) na escala 200
     for k in ("spine", "aorta"):
         assert np.nonzero(out[k].any(axis=1))[0].max() <= floor + 0.02 * 200 + 1, k
@@ -90,6 +90,22 @@ def test_lateral_masks_corta_coluna_e_aorta_no_recesso():
     lf = _box(200, 200, 0.1, 0.6, 0.2, 0.8)
     out = seg_cxas.lateral_masks(cx, (200, 200), lf)
     assert np.nonzero(out["spine"].any(axis=1))[0].max() <= 120 + 5
+
+
+def test_piso_toracico_ignora_vazamento_anterior_do_campo():
+    """O campo do MedLens pode escorrer pela parede abdominal anterior: o piso é o recesso do lado da coluna."""
+    cx = _cx_lateral(100, 100, True, keys=("heart", "spine"))      # coluna à direita (posterior)
+    lf = _box(100, 100, 0.10, 0.70, 0.20, 0.80)
+    lf[70:95, 20:30] = True                                       # vazamento anterior (esquerda da imagem)
+    assert seg_cxas.thoracic_floor(cx, lf, (100, 100)) == 69
+    out = seg_cxas.lateral_masks(cx, (100, 100), lf)
+    assert np.nonzero(out["spine"].any(axis=1))[0].max() == 69 + 2
+
+
+def test_sem_pulmao_nao_corta_e_declara(cx_on, monkeypatch):
+    cx = _cx_lateral(100, 100, True, keys=("heart", "spine"))
+    out = seg_cxas.lateral_masks(cx, (100, 100), None)
+    assert "_thoracic_floor" not in out and out["spine"].sum() == cx["spine"].sum()
 
 
 def test_lateral_masks_exige_coracao_e_coluna():

@@ -135,7 +135,7 @@ _LATERAL = {"lung_field", "lungs", "heart", "diaphragm", "spine", "sternum", "tr
 def supported_structures(mode: str, view_class: str = "frontal") -> set[str]:
     """mode: 'model' | 'heur'; view_class: 'frontal' | 'lateral'. Keys the pipeline is able to produce."""
     if view_class == "lateral":
-        return set(_LATERAL) | (set(seg_cxas.CXAS_KEYS) if seg_cxas.enabled() else set())
+        return set(_LATERAL) | ((set(seg_cxas.CXAS_KEYS) - seg_cxas.LATERAL_NO_FILL) if seg_cxas.enabled() else set())
     extra = set(seg_cxas.CXAS_KEYS) if seg_cxas.enabled() else set()
     if mode == "model":
         return set(seg_model.PSP_KEYS.values()) | {"lungs"} | extra
@@ -350,6 +350,7 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
                     masks.pop(k, None)            # o prior geométrico sai mesmo se o CXAS não tiver a estrutura
                 masks.update(lat_cx)
                 masks["_estimativa"] = tuple(k for k in masks.get("_estimativa", ()) if k not in lat_cx)
+                lat_cx = {k: v for k, v in lat_cx.items() if not k.startswith("_")}
             if onnx_lat and not lat_cx:
                 seg_desc = (f"ONNX MedLens perfil ({onnx_lat['version']}, sha {onnx_lat['sha256']}); treinado em adultos "
                             "(dado sintético de TC), não validado em crianças — confirme visualmente")
@@ -359,8 +360,10 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
             elif lat_cx:
                 base_desc = ("campo pulmonar/diafragma por sinal de imagem" if not onnx_lat else
                              f"campo pulmonar/diafragma por ONNX MedLens perfil ({onnx_lat['version']})")
-                seg_desc = (f"{', '.join(sorted(lat_cx))} por CXAS (modelo de pesquisa, MIT, não certificado; "
-                            f"coluna e aorta só no segmento torácico); {base_desc}")
+                cx_names = sorted(lat_cx)
+                corte = ("coluna e aorta só no segmento torácico, até o recesso costofrênico posterior"
+                         if "_thoracic_floor" in masks else "sem campo pulmonar para limitar coluna e aorta ao tórax")
+                seg_desc = f"{', '.join(cx_names)} por CXAS (modelo de pesquisa, MIT, não certificado; {corte}); {base_desc}"
                 lat_keep = {k: v for k, v in masks.items() if k not in lat_cx}
                 structures = _structures(lat_keep, full, scale, spacing, "model" if onnx_lat else "heuristic", _ORDER,
                                          conf=ONNX_CONF["lateral"] if onnx_lat else None)
