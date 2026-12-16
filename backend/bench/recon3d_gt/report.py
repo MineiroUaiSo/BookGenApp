@@ -135,9 +135,51 @@ def inputs_summary(R) -> str:
     return "\n".join(out)
 
 
+def masks2d_table(R) -> str:
+    """Dice 2D entre a máscara do pipeline real (cache) e a projeção ideal, por incidência; perfil: pulmões
+    comparados como `lung_field` (união D+E). Ausente conta 0."""
+    import base64
+    import io
+
+    from PIL import Image
+
+    from app.schemas import RXImageAnalysis
+    from bench.recon3d_gt.drr import load_case
+    acc = defaultdict(list)
+    for cid in sorted(R.get(("pipeline", "hull"), {})):
+        case = load_case(str(DATA / f"{cid}_ct.nii.gz"), str(DATA / f"{cid}_mask.nii.gz"), cid)
+        ideal = {k: case.masks2d(k) for k in EVAL_KEYS}
+        for vi, view in ((0, "pa"), (1, "lat")):
+            a = RXImageAnalysis.model_validate_json((DATA / "pipeline" / f"{cid}_{view}.json").read_text())
+            pm = {s.key: np.asarray(Image.open(io.BytesIO(base64.b64decode(s.mask_png_b64))).convert("L")
+                                    .resize((case.drr_pa.shape[1] if vi == 0 else case.drr_lat.shape[1],
+                                             case.drr_pa.shape[0]), Image.NEAREST)) > 127
+                  for s in a.structures if s.mask_png_b64}
+            keys = [k for k in EVAL_KEYS if not k.startswith("ribs")]
+            if view == "lat":
+                pm.setdefault("lung_field_", pm.get("lung_field"))
+            for k in keys:
+                g = ideal[k][vi]
+                if view == "lat" and k in ("right_lung", "left_lung"):
+                    if k == "left_lung":
+                        continue
+                    g = ideal["right_lung"][1] | ideal["left_lung"][1]
+                    p, kk = pm.get("lung_field"), "pulmões (campo)"
+                else:
+                    p, kk = pm.get(k), NAMES[k]
+                d = 0.0 if p is None or not p.any() else 2 * (p & g).sum() / (p.sum() + g.sum())
+                acc[(view, kk)].append(float(d))
+        del case
+    rows = ["| incidência | estrutura | Dice 2D médio [IC 95%] | presente |", "|---|---|---|---|"]
+    for (view, kk), v in acc.items():
+        rows.append(f"| {view.upper()} | {kk} | {_fmt(*bootstrap_ci(v))} | {sum(x > 0 for x in v)}/{len(v)} |")
+    return "\n".join(rows)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--results", default=str(DATA / "results.jsonl"))
+    ap.add_argument("--masks2d", action="store_true", help="Dice 2D pipeline x projeção ideal (recarrega as TCs)")
     args = ap.parse_args()
     R = load(Path(args.results))
     print("## Resumo\n")
@@ -151,7 +193,11 @@ def main():
         print(f"\n### Pareado template_ef − hull ({COND_PT[cond]}), Dice, ausente = 0\n")
         print(paired(R, cond))
         print(f"\n### Pareado template_ef − hull ({COND_PT[cond]}), HD95 (mm; negativo = template melhor), só presentes\n")
-        print(paired(R, cond, "hd95", missing_zero=False).replace("Δhd95", "ΔHD95"))
+        print(paired(R, cond, "hd95", missing_zero=False).replace("Δhd95", "ΔHD95")
+              .replace("casos em que template_ef > hull", "casos em que template_ef > hull (pior)"))
+    if args.masks2d:
+        print("\n## Qualidade 2D do pipeline real contra a projeção ideal (Dice 2D por incidência)\n")
+        print(masks2d_table(R))
 
 
 if __name__ == "__main__":
