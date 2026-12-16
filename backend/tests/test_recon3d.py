@@ -323,7 +323,13 @@ def _fake_template(shift=(7.0, 3.0, -5.0), with_aorta=True):
 
 
 def reconstruct_hull_scene(f, l):
-    glb, _, _ = reconstruct(f, l)
+    import os
+    old = os.environ.get("MEDLENS_RECON3D_HYBRID")
+    os.environ["MEDLENS_RECON3D_HYBRID"] = "off"   # senão o híbrido chamaria o template falso recursivamente
+    try:
+        glb, _, _ = reconstruct(f, l)
+    finally:
+        os.environ["MEDLENS_RECON3D_HYBRID"] = old
     return trimesh.load(io.BytesIO(glb), file_type="glb", force="scene")
 
 
@@ -349,9 +355,9 @@ def test_hibrido_troca_aorta_pelo_template_alinhado_aos_pulmoes(monkeypatch):
     assert set(sc.geometry) == set(sc_h.geometry)
     # aorta virou o cilindro do template, alinhado: o deslocamento do template (shift) foi desfeito
     ao = sc.geometry["aorta"]
-    assert abs(ao.bounds[1][1] - ao.bounds[0][1] - 120) < 3
+    assert abs(ao.bounds[1][2] - ao.bounds[0][2] - 120) < 3     # o cilindro do template (eixo z) veio intacto
     ch = np.average([g.center_mass for k, g in sc_h.geometry.items() if "lung" in k], axis=0)
-    assert abs(ao.center_mass[0] - ch[0]) < 2 and abs(ao.center_mass[2] - ch[2]) < 2
+    assert np.allclose(ao.center_mass, [0.0, 30.0, 0.0], atol=1)  # shift do template desfeito
     # pulmões idênticos ao hull
     assert np.allclose(sc.geometry["left_lung"].vertices, sc_h.geometry["left_lung"].vertices)
     lab = {m.key: m.label for m in out}["aorta"]

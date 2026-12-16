@@ -125,8 +125,11 @@ def run_method(method: str, F, L):
     from app.recon3d import reconstruct
     from app.recon3d.proto_adapter import reconstruct_template
     os.environ.pop("MEDLENS_RECON3D_TEMPLATE", None)
+    # "hull" = visual hull puro (o app agora troca a aorta pelo template por padrão: MEDLENS_RECON3D_HYBRID);
+    # "hybrid_app" = reconstruct() do app com o híbrido padrão (aorta)
+    os.environ["MEDLENS_RECON3D_HYBRID"] = "aorta" if method == "hybrid_app" else "off"
     t = time.time()
-    glb, meshes, _ = (reconstruct if method == "hull" else reconstruct_template)(F, L)
+    glb, meshes, _ = (reconstruct_template if method == "template" else reconstruct)(F, L)
     return glb, {m.key: m.volume_ml for m in meshes}, time.time() - t
 
 

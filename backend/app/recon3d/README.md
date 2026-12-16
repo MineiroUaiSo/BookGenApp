@@ -2,6 +2,17 @@
 
 Casco visual (visual hull) das máscaras 2D + priors anatômicos. **Não é TC**: é um modelo de ensino.
 
+## Híbrido: aorta do atlas BodyParts3D (padrão quando o npz existe)
+
+`MEDLENS_RECON3D_HYBRID` (padrão `aorta`; `off` desliga; `aorta,spine` também troca a coluna). Com o npz do template
+disponível, `reconstruct()` mantém o visual hull em tudo e troca **só a malha da aorta** pela do template
+(`reconstruct_template`), transladada para que o centróide dos pulmões do template coincida com o do hull (mesma âncora
+da bancada C4b). Qualquer erro ou npz ausente cai em silêncio no hull puro. Rótulo e texto do método registram
+"forma do atlas BodyParts3D (CC BY-SA) ajustada às silhuetas". Motivo (bancada com CXAS, 16 TCs): o hull infla a aorta
+(erro de volume 105%) e o template a reduz a 32% (Dice 0,29 → 0,36). A coluna fica opt-in (HD95 melhor, Dice igual, pior
+com perfil ideal). `MEDLENS_RECON3D_TEMPLATE=1` (abaixo) segue com a mesma semântica: reconstrução 100% por template.
+Verificação: `python -m bench.recon3d_gt.verify_hybrid_app`.
+
 ## Template BodyParts3D (protótipo, desligado por padrão)
 
 `MEDLENS_RECON3D_TEMPLATE=1` faz `reconstruct()` tentar primeiro a deformação de um template torácico
