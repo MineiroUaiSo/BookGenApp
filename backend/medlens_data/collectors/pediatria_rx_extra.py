@@ -469,62 +469,79 @@ def run_cxas(items: list[tuple[str, np.ndarray]], workdir: Path, batch: int = 10
     return out
 
 
-def candidates(per_band: int = 40, use_cxas: bool = True) -> dict:
+def _save_masks(d: Path, masks: dict, prefix: str = ""):
+    d.mkdir(parents=True, exist_ok=True)
+    for k in ("lungs", "left_lung", "right_lung", "heart"):
+        if k in masks:
+            Image.fromarray((masks[k] * 255).astype(np.uint8)).save(d / f"{prefix}{k}.png")
+
+
+def _load_masks(d: Path, prefix: str = "") -> dict:
+    return {k: np.array(Image.open(d / f"{prefix}{k}.png")) > 127 for k in ("lungs", "left_lung", "right_lung", "heart")
+            if (d / f"{prefix}{k}.png").exists()}
+
+
+def candidates(per_band: int = 30, use_cxas: bool = True) -> dict:
+    """Resumable: phase 1 app pipeline (per image, cached in candidates/<id>/ + _cand/<id>.json), phase 2 CXAS
+    (0-1 and 1-5 y only; cached as candidates/<id>/cxas_*.png), phase 3 overlays + review rows."""
     sys.path.insert(0, str(BACKEND))
-    from app.rx import analyze_image
     from bench.rx_bench import _fake_ds, ctr_from_masks, decode_struct_mask, dice_iou, load_gray, load_mask
     rows = [json.loads(l) for l in (ALL / "manifest.jsonl").open()]
     sample = _sample(rows, per_band)
-    existing = set()
-    if REVIEW_CSV.exists():
-        existing = {l.split(";")[0].lstrip("\ufeff") for l in REVIEW_CSV.open(encoding="utf-8-sig")}
-    results, cache = {}, {}
+    cdir = lambda r: DATA_ROOT / r["extra"]["dataset_dir"] / "candidates" / r["id"]
+    (ALL / "_cand").mkdir(parents=True, exist_ok=True)
+    (ALL / "sample.json").write_text(json.dumps([r["id"] for r in sample]))
+    analyze_image = None
     for i, r in enumerate(sample):
-        ex = r["extra"]
+        jp = ALL / "_cand" / f"{r['id']}.json"
+        if jp.exists():
+            continue
+        if analyze_image is None:
+            from app.rx import analyze_image
         img = load_gray(ALL / r["path"], 1024)
-        shape = img.shape
         view = r["view"] if r["view"] in ("PA", "AP") else "AP"
         a = analyze_image(img, r["id"], _fake_ds(view), use_model=True)
         pred = {}
         for st in a.structures:
-            m = decode_struct_mask(st, shape)
-            if m is not None:
+            m = decode_struct_mask(st, img.shape)
+            if m is not None and st.key in ("left_lung", "right_lung", "heart"):
                 pred[st.key] = m
         if "left_lung" in pred or "right_lung" in pred:
-            pred["lungs"] = pred.get("left_lung", np.zeros(shape, bool)) | pred.get("right_lung", np.zeros(shape, bool))
+            pred["lungs"] = pred.get("left_lung", np.zeros(img.shape, bool)) | pred.get("right_lung", np.zeros(img.shape, bool))
+        _save_masks(cdir(r), pred)
+        jp.write_text(json.dumps({"seg_quality": a.quality.get("segmentação", ""), "shape": list(img.shape)}))
+        print("pipeline", i + 1, "/", len(sample), r["id"], flush=True)
+    if use_cxas:
+        todo = [r for r in sample if r["extra"]["age_band"] in ("0-1a", "1-5a") and not (cdir(r) / "cxas_heart.png").exists()]
+        for j in range(0, len(todo), 8):
+            chunk = todo[j:j + 8]
+            cx = run_cxas([(r["id"], load_gray(ALL / r["path"], 1024)) for r in chunk], ALL / "_cxas_tmp" / f"b{j:04d}", batch=8)
+            for r in chunk:
+                if r["id"] in cx:
+                    _save_masks(cdir(r), cx[r["id"]], "cxas_")
+    existing = set()
+    if REVIEW_CSV.exists():
+        existing = {l.split(";")[0].lstrip("\ufeff") for l in REVIEW_CSV.open(encoding="utf-8-sig")}
+    results, out_rows = {}, []
+    for r in sample:
+        ex = r["extra"]
+        img = load_gray(ALL / r["path"], 1024)
+        shape = img.shape
+        meta = json.loads((ALL / "_cand" / f"{r['id']}.json").read_text())
+        pred = _load_masks(cdir(r))
+        c = _load_masks(cdir(r), "cxas_")
         sm = {k: load_mask(ALL / p, shape) for k, p in ex.get("second_model_masks", {}).items()}
         if sm:
             sm["lungs"] = sm["left_lung"] | sm["right_lung"]
-        cache[r["id"]] = (img, pred, sm)
-        results[r["id"]] = {"origin": ex["origin_source"], "age_band": ex["age_band"], "age_months": ex["age_months"],
-                            "view": r["view"], "ctr_candidate": ctr_from_masks(pred.get("heart"), pred.get("lungs")),
-                            "ctr_chexmask": ctr_from_masks(sm.get("heart"), sm.get("lungs")) if sm else None,
-                            "agree_chexmask": {k: dice_iou(pred[k], sm[k])[0] for k in ("lungs", "heart") if k in pred and k in sm},
-                            "seg_quality": a.quality.get("segmentação", "")}
-        if (i + 1) % 20 == 0:
-            print("pipeline", i + 1, "/", len(sample), flush=True)
-    # CXAS is slow on CPU (~40 s/image): run it where the app has no evidence (0-1 and 1-5 y)
-    cx = run_cxas([(rid, v[0]) for rid, v in cache.items() if results[rid]["age_band"] in ("0-1a", "1-5a")],
-                  ALL / "_cxas_tmp") if use_cxas else {}
-    out_rows = []
-    for r in sample:
-        ex = r["extra"]
-        img, pred, sm = cache[r["id"]]
-        res = results[r["id"]]
-        c = cx.get(r["id"])
+        res = {"origin": ex["origin_source"], "age_band": ex["age_band"], "age_months": ex["age_months"], "view": r["view"],
+               "seg_quality": meta["seg_quality"], "ctr_candidate": ctr_from_masks(pred.get("heart"), pred.get("lungs"))}
+        if sm:
+            res["ctr_chexmask"] = ctr_from_masks(sm["heart"], sm["lungs"])
+            res["chexmask_rca_mean"] = ex["second_model"]["dice_rca_mean"]
+            res["agree_chexmask"] = {k: dice_iou(pred[k], sm[k])[0] for k in ("lungs", "heart") if k in pred}
         if c:
-            c = {k: (np.array(Image.fromarray(v).resize(img.shape[::-1], Image.NEAREST)) if isinstance(v, np.ndarray) and v.shape != img.shape else v)
-                 for k, v in c.items()}
-            res["ctr_cxas"] = ctr_from_masks(c["heart"], c["lungs"])
-            res["agree_cxas"] = {k: dice_iou(pred[k], c[k])[0] for k in ("lungs", "heart") if k in pred}
-        cd = DATA_ROOT / ex["dataset_dir"] / "candidates" / r["id"]
-        cd.mkdir(parents=True, exist_ok=True)
-        for k, m in pred.items():
-            if k in ("lungs", "left_lung", "right_lung", "heart"):
-                Image.fromarray((m * 255).astype(np.uint8)).save(cd / f"{k}.png")
-        if c:
-            for k in ("lungs", "left_lung", "right_lung", "heart"):
-                Image.fromarray((c[k] * 255).astype(np.uint8)).save(cd / f"cxas_{k}.png")
+            res["ctr_cxas"] = ctr_from_masks(c.get("heart"), c.get("lungs"))
+            res["agree_cxas"] = {k: dice_iou(pred[k], c[k])[0] for k in ("lungs", "heart") if k in pred and k in c}
         layers = {}
         if sm:
             layers["CheXmask coracao (magenta)"] = (sm["heart"], (255, 0, 255))
@@ -539,9 +556,10 @@ def candidates(per_band: int = 40, use_cxas: bool = True) -> dict:
         age_txt = f"{ex['age_months']}m" if ex["age_months"] is not None else "idade?"
         overlay(img, layers, f"{r['id']} {age_txt} {r['view']} [{ex['age_band']}] CANDIDATO - nao e gabarito", REPO / ov_rel)
         res["overlay"] = ov_rel
+        results[r["id"]] = res
         if r["id"] in existing:
             continue
-        notes = [f"incidencia {r['view'] or 'n/d'}"]
+        notes = [f"incidencia {r['view'] or 'n/d'}", "segmentacao app: " + meta["seg_quality"]]
         if ex.get("age_basis"):
             notes.append("idade: " + ex["age_basis"])
         if res.get("agree_cxas"):
@@ -549,9 +567,12 @@ def candidates(per_band: int = 40, use_cxas: bool = True) -> dict:
                          + (f"; ICT CXAS {res['ctr_cxas']:.3f}" if res.get("ctr_cxas") else ""))
         if res.get("agree_chexmask"):
             notes.append("app x CheXmask: " + ", ".join(f"{k} {v:.2f}" for k, v in res["agree_chexmask"].items())
-                         + (f"; ICT CheXmask {res['ctr_chexmask']:.3f}" if res.get("ctr_chexmask") else ""))
+                         + (f"; ICT CheXmask {res['ctr_chexmask']:.3f}" if res.get("ctr_chexmask") else "")
+                         + f"; RCA CheXmask {res['chexmask_rca_mean']:.2f}")
         if ex["origin_source"] == "europepmc_figure":
             notes.append("figura de artigo (pode ter setas/recorte)")
+        if ex["origin_source"] == "kermany_guangzhou":
+            notes.append("idade so da coorte (1-5 a)")
         out_rows.append({
             "id": r["id"], "fonte": ex["origin_source"], "idade_meses": ex["age_months"] if ex["age_months"] is not None else "",
             "faixa_etaria": ex["age_band"], "sexo": ex.get("sex") or "", "paciente": ex["patient_id"], "split_proposto": "dev",
@@ -591,6 +612,6 @@ if __name__ == "__main__":
     elif cmd == "combined":
         print(len(combined()), "records")
     elif cmd == "candidates":
-        print(len(candidates(int(sys.argv[2]) if len(sys.argv) > 2 else 40, "--no-cxas" not in sys.argv)), "analysed")
+        print(len(candidates(int(sys.argv[2]) if len(sys.argv) > 2 else 30, "--no-cxas" not in sys.argv)), "analysed")
     else:
         print(__doc__)

@@ -224,10 +224,10 @@ def build_extract_tasks(source: str, limit: Optional[int], seed: int = 0, epmc_s
 
 def _frontal_first(tasks: list[dict]) -> list[dict]:
     """Stable execution-order tiers (the sample itself is unchanged): (0) non-lateral images of rx.normal studies and of
-    effusion/costophrenic studies, (1) non-lateral images of other target studies, (2) other non-lateral images,
+    effusion/costophrenic/cardiomegaly studies, (1) non-lateral images of other target studies, (2) other non-lateral images,
     (3) laterals (classified by us anyway; the alert/rule work needs frontals). Study order inside a tier is the fixed
     shuffled order. Lets B2/B3 start on a complete-by-tier subset on a shared, slow machine."""
-    eff = {"rx.pleural_effusion", "rx.costophrenic_blunting"}
+    eff = {"rx.pleural_effusion", "rx.costophrenic_blunting", "rx.cardiomegaly"}
 
     def tier(t):
         if (t["gt_view"] or "").upper() == "LATERAL":
