@@ -23,7 +23,8 @@ def _anatomic(spine_left: bool = True, humerus: bool = False) -> np.ndarray:
     lung = (xx > 135) & (xx < 335) & (yy > 80) & (yy < bottom)
     s[lung] = 0.22
     heart = ((xx - 320) / 70.0) ** 2 + ((yy - 330) / 75.0) ** 2 <= 1.0
-    s[heart & lung] = 0.62                      # o coração recorta o campo (fica fora da máscara de ar)
+    s[heart & lung] = 0.62                      # o coração recorta o campo (fica fora da máscara de ar) ...
+    s[lung & ~heart & (xx > 240) & (yy > 230)] = 0.33     # ... e adensa o terço ântero-inferior do campo
     s[(xx > 85) & (xx < 125) & (yy > 30)] = 0.85
     s[(xx > 345) & (xx < 358) & (yy > 100) & (yy < 330)] = 0.85
     if humerus:
@@ -63,7 +64,7 @@ def test_umero_elevado_anterior_nao_inverte_a_orientacao():
     o = H.lateral_orientation(s)
     assert o["posterior"] == "left"
     assert o["cues"]["bright"] > 0                # a pista de brilho discorda ...
-    assert o["confident"]                         # ... mas as outras três vencem
+    assert o["confident"]                         # ... mas coração (recorte + densidade) vence
 
 
 def test_sem_pistas_fica_indeterminado_e_sem_priors_de_coluna_esterno():

@@ -425,10 +425,13 @@ def _lateral_templates(s: np.ndarray, lung: np.ndarray, t: float, posterior: str
 
 
 # ---- lateral orientation (which image side is posterior = spine) without DICOM tags
-# Four antisymmetric cues (positive = spine on the image RIGHT), each divided by its median |value| on the dev set
-# (real IU lateral films, mirror-balanced) and clipped to +-2. Tuned on IU dev only; see
-# docs/benchmarks/trilha_r6_orientacao_log.md. Vertebral periodicity was tested and dropped (63 % on dev).
+# Three antisymmetric cues (positive = spine on the image RIGHT), each divided by its median |value| on the dev set
+# (real IU lateral films, mirror-balanced) and clipped to +-2, then summed. Tuned on IU dev; PAX-Ray++ used only as
+# an acceptance gate; see docs/benchmarks/trilha_r6_orientacao_log.md. Dropped: vertebral periodicity (63 % on
+# dev) and the posterior-recess cue (posture dependent: 47 % on the supine CT-projected PAX-Ray++ laterals, and
+# infants are often filmed supine); `recess` is still computed and returned for inspection, with weight 0.
 _ORIENT_SCALE = {"notch": 0.086, "recess": 0.202, "lowdens": 0.078, "bright": 0.167}
+_ORIENT_WEIGHT = {"notch": 1.0, "recess": 0.0, "lowdens": 1.0, "bright": 1.0}
 _ORIENT_BAND = 0.5     # |score| below this (or fewer than 2 agreeing cues) = indeterminate (dev sweep)
 
 
@@ -488,10 +491,11 @@ def lateral_orientation(s: np.ndarray, lung: Optional[np.ndarray] = None,
         return {"posterior": "right", "confident": False, "score": 0.0, "cues": {}}
     cues = _orientation_cues(s.astype(np.float32), lung)
     z = {k: float(np.clip(cues[k] / _ORIENT_SCALE[k], -2.0, 2.0)) for k in _ORIENT_SCALE}
-    score = float(sum(z.values()))
+    used = {k: v for k, v in z.items() if _ORIENT_WEIGHT[k] > 0}
+    score = float(sum(_ORIENT_WEIGHT[k] * v for k, v in used.items()))
     sgn = 1.0 if score >= 0 else -1.0
-    agree = sum(1 for v in z.values() if v * sgn > 0.25)
-    against = sum(1 for v in z.values() if v * sgn < -0.25)
+    agree = sum(1 for v in used.values() if v * sgn > 0.25)
+    against = sum(1 for v in used.values() if v * sgn < -0.25)
     confident = abs(score) >= _ORIENT_BAND and agree >= 2 and agree > against
     return {"posterior": "right" if score >= 0 else "left", "confident": bool(confident), "score": score,
             "cues": z}
@@ -516,7 +520,7 @@ def segment_chest_lateral(s: np.ndarray, posterior: Optional[str] = None,
     Hl, Wl = r1 - r0 + 1, c1 - c0 + 1
     confident = True
     if posterior not in ("left", "right"):
-        # no tag: combined cues (heart notch, posterior recess, anterior density, posterior strip); the old
+        # no tag: combined cues (heart notch, anterior lower density, posterior strip); the old
         # strip-only rule was right on 50/89 real IU laterals. Uncertain -> no spine/sternum priors.
         ori = lateral_orientation(s, lung_hint=lung_hint)
         posterior, confident = ori["posterior"], ori["confident"]
