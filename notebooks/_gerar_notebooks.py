@@ -40,7 +40,17 @@ def _achar_backend():
 BACKEND = _achar_backend()
 if BACKEND is None:                                   # Colab: clona a branch do GitHub (repositório público de código)
     if not pathlib.Path("/content/BookGenApp").exists():
-        subprocess.check_call(["git", "clone", "--depth", "1", "--branch", BRANCH, REPO_URL, "/content/BookGenApp"])
+        _cmd = ["git", "clone", "--depth", "1", "--branch", BRANCH, REPO_URL, "/content/BookGenApp"]
+        if subprocess.run(_cmd).returncode != 0:
+            # Repositório privado: crie um token do GitHub (somente leitura) e salve-o nos Secrets do Colab
+            # (ícone de chave na barra lateral) com o nome GITHUB_TOKEN. O token nunca é impresso.
+            import base64
+            from google.colab import userdata
+            _tok = userdata.get("GITHUB_TOKEN")
+            _hdr = "Authorization: Basic " + base64.b64encode(f"x-access-token:{_tok}".encode()).decode()
+            subprocess.check_call(["git", "-c", f"http.extraHeader={_hdr}", *_cmd[1:]],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            del _tok, _hdr
     BACKEND = pathlib.Path("/content/BookGenApp/backend")
 REPO_DIR = BACKEND.parent
 if str(BACKEND) not in sys.path:

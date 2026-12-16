@@ -70,3 +70,10 @@ python -m pytest tests/test_train_smoke.py tests/test_rx_seg_onnx.py
 MEDLENS_SMOKE=1 jupyter nbconvert --to notebook --execute notebooks/MedLens_RX_01_segmentacao_frontal.ipynb --output-dir /tmp/nb
 ```
 Fora do Colab o Drive não é montado (pasta local `MEDLENS_RUNS`, padrão `~/MedLens_runs`).
+
+
+## Repositório privado?
+Se o GitHub do projeto for privado, a célula de preparação não consegue clonar. Nesse caso:
+1. Crie um token no GitHub (Settings → Developer settings → Fine-grained token, **somente leitura** do repositório `BookGenApp`).
+2. No Colab, clique no ícone de chave (**Secrets**), adicione `GITHUB_TOKEN` com o valor do token e ative "Acesso do notebook".
+3. Rode de novo. O token nunca é impresso nem salvo no Drive.
