@@ -16,6 +16,83 @@ ICT_INCERTEZA_TXT = ("ICT de segmentação por modelo com incerteza de ±0,05: a
                      "(borda esquerda curta); não usar para excluir aumento da silhueta cardíaca")
 
 
+# ---------------------------------------------------------------- ICT: bandas aprovadas pelo dono (2026-12-16)
+# docs/research/ict_faixa_cinzenta.md §3.2-3.5. Semi-largura do intervalo h = max(0,03; 2,05 × MAE validado); MAE do ICT
+# de modelo validado = 0,025 (JSRT, rx.md) -> h = 0,05. +0,02 (uma vez) com rotação (inspiração excluída, ver assess_ctr) e/ou
+# bordas cardíacas possivelmente obscurecidas; nesses casos "aumentado" fica no máximo limítrofe (borderline). Não vira
+# "não avaliável" automaticamente: no IU dev a flag técnica aparece em ~60% das frontais e anularia o ICT (log B4).
+# Texto nunca diz "normal" nem "exclui".
+ICT_MAE_VALIDADO = 0.025
+ICT_H_EXTRA = 0.02
+CTR_BANDS = {"PA": (0.45, 0.55), "AP": (0.50, 0.60)}            # adulto: esperado < lo, limítrofe lo..hi, aumentado > hi
+# Pediatria (PROVISÓRIO, requires_physician_validation; P-CLIN-1): ICT só >= 60 meses e PA declarada.
+# 5-8 anos: < 0,50 / 0,50-0,55 / > 0,55 (doc §3.2, livro-texto [NV]); > 8 anos: bandas de adulto PA.
+PED_MIN_MONTHS = 60
+PED_BANDS = ((96, (0.50, 0.55), "criança 5-8 anos"), (216, (0.45, 0.55), ">8 anos/adolescente (bandas de adulto PA)"))
+_OBSCURING = ("Effusion", "Consolidation")
+
+
+def ict_half_width(mae: float = ICT_MAE_VALIDADO) -> float:
+    return round(max(0.03, 2.05 * mae), 2)
+
+
+def _br(v: float) -> str:
+    return f"{v:.2f}".replace(".", ",")
+
+
+class CtrAssessment:
+    """Classificação do ICT de modelo numa banda. category: esperado | limitrofe | aumentado | nao_avaliavel |
+    nao_avaliado_idade (pediatria fora da faixa/incidência)."""
+
+    def __init__(self, value, view, category, band, h, notes, pediatric=False, band_name=None):
+        self.value, self.view, self.category, self.band, self.h = value, view, category, band, h
+        self.notes, self.pediatric, self.band_name = notes, pediatric, band_name
+        self.requires_physician_validation = pediatric
+
+    @property
+    def interval(self) -> tuple[float, float]:
+        return round(self.value - self.h, 2), round(self.value + self.h, 2)
+
+    @property
+    def text(self) -> str:
+        lo, hi = self.interval
+        return f"ICT {_br(self.value)} ({_br(lo)}–{_br(hi)})"
+
+    @property
+    def band_text(self) -> str:
+        return f"{_br(self.band[0])}–{_br(self.band[1])}" if self.band else ""
+
+
+def assess_ctr(value: float, view: str, quality: Optional[dict] = None, zones: Optional[dict] = None,
+               age_months: Optional[float] = None, view_declared: bool = False) -> CtrAssessment:
+    """Banda do ICT (adulto PA/AP ou pediatria provisória) com intervalo ±h e alargamento por limitações."""
+    q = quality or {}
+    # Inspiração fica de fora: a contagem de arcos marca "possivelmente insuficiente" em 82% (151/185) das frontais
+    # rx.normal do IU dev (log B4) — sinal sem validade; volta quando a contagem for validada.
+    tech = q.get("rotação", "").startswith("possível")
+    obsc = any((zones or {}).get(k) == "sugestivo" for k in _OBSCURING)
+    h = ict_half_width()
+    notes = []
+    if age_months is not None:
+        if age_months < PED_MIN_MONTHS or view != "PA" or not view_declared:
+            why = ("abaixo de 5 anos" if age_months < PED_MIN_MONTHS else
+                   "incidência PA não declarada" if view == "PA" else f"incidência {view}")
+            return CtrAssessment(value, view, "nao_avaliado_idade", None, h,
+                                 [f"ICT não avaliado nesta faixa etária/incidência ({why})"], pediatric=True)
+        band, name = next((b, n) for lim, b, n in PED_BANDS if age_months < lim)
+        notes.append(f"bandas pediátricas PROVISÓRIAS ({name}): pendentes de validação por médico")
+    else:
+        band, name = CTR_BANDS["AP" if view == "AP" else "PA"], None
+    if tech or obsc:          # alarga uma vez (+0,02), não acumula; "não avaliável" fica para segmentação heurística (R7)
+        h += ICT_H_EXTRA
+        why = " e ".join(w for w, c in (("rotação", tech),
+                                        ("bordas cardíacas possivelmente obscurecidas (derrame/consolidação 'sugestivo' no modelo)", obsc)) if c)
+        notes.append(f"{why}: intervalo alargado em 0,02")
+    lo, hi = band
+    cat = "aumentado" if value > hi else "limitrofe" if value >= lo else "esperado"
+    return CtrAssessment(value, view, cat, band, round(h, 2), notes, pediatric=age_months is not None, band_name=name)
+
+
 class Conv:
     """work-pixel -> physical conversion (mm if spacing known, else full-res px)."""
 
@@ -128,7 +205,7 @@ def measure_frontal(masks: dict[str, np.ndarray], conv: Conv, view: str, origin:
         rowmid = int((hy0 + hy1) / 2)
         ms.append(RXMeasurement(
             key="cardiothoracic_ratio", label="Índice cardiotorácico", value=round(float(ctr), 3), unit="",
-            normal_range="< 0,50 (PA); AP magnifica a silhueta",
+            normal_range="adulto PA: < 0,45 esperado, 0,45–0,55 limítrofe, > 0,55 aumentado; AP: 0,50–0,60 limítrofe",
             limitations=[ICT_INCERTEZA_TXT] if origin in ("model", "cxas") else [],
             drawing=[conv.seg(hx0, rowmid, hx1, rowmid), conv.seg(ux0, uy1 - 0.1 * Hl, ux1, uy1 - 0.1 * Hl)]))
         ms.append(RXMeasurement(key="heart_width", label="Largura máxima da silhueta cardíaca",

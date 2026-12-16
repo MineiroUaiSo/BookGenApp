@@ -141,14 +141,19 @@
     }
   },
   "costophrenic_rule": {
-    "n": 459,
-    "pos": 13,
-    "sens": 0.07692307692307693,
+    "n": 222,
+    "pos": 37,
+    "sens": 0.02702702702702703,
     "sens_ci": [
-      0.013710066379696323,
-      0.3331453392824736
+      0.005,
+      0.138
     ],
-    "spec": 0.9932735426008968,
-    "demoted": true
+    "spec": 0.9945945945945946,
+    "demoted": true,
+    "fonte": "R6 B2: regra do ângulo >= 95 graus no cache B0 (IU dev, estudos completos com frontal nossa, derrame/seio x rx.normal). Regra geométrica nova: portão no limite (ΔAUC IC inferior +0,0004) em cache parcial e sem revisão de overlays -> não adotada; rebaixamento mantido."
+  },
+  "geometric_rules": {
+    "tracheal_deviation_pct_borderline": 4.1,
+    "_fonte": "R6 B3: percentil 97,5 de |desvio traqueal| em 187 estudos rx.normal IU dev com frontal (4,07%); disparo em normais 6,4% -> 3,2% (CV). Demais regras mantidas (já disparam <= 2,5% dos normais; baixar o limiar só criaria alertas sem alvo validado)."
   }
 }

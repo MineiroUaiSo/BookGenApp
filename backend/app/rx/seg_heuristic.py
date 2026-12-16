@@ -424,6 +424,79 @@ def _lateral_templates(s: np.ndarray, lung: np.ndarray, t: float, posterior: str
     return res
 
 
+# ---- lateral orientation (which image side is posterior = spine) without DICOM tags
+# Four antisymmetric cues (positive = spine on the image RIGHT), each divided by its median |value| on the dev set
+# (real IU lateral films, mirror-balanced) and clipped to +-2. Tuned on IU dev only; see
+# docs/benchmarks/trilha_r6_orientacao_log.md. Vertebral periodicity was tested and dropped (63 % on dev).
+_ORIENT_SCALE = {"notch": 0.086, "recess": 0.202, "lowdens": 0.078, "bright": 0.167}
+_ORIENT_BAND = 0.5     # |score| below this (or fewer than 2 agreeing cues) = indeterminate (dev sweep)
+
+
+def _orientation_cues(s: np.ndarray, lung: np.ndarray) -> dict[str, float]:
+    """Cues for the spine side of a lateral chest film, from the image and its lung-field mask.
+    notch:   the heart indents the lower lung field anteriorly (convex hull minus lung, lower part).
+    recess:  the posterior costophrenic recess reaches lower than the anterior one.
+    lowdens: in the lower half the lung field is denser (brighter) anteriorly, over the heart.
+    bright:  the strip just outside the lung is denser posteriorly (spine, scapulae, back muscles)."""
+    Hh, W = s.shape
+    ys, xs = np.nonzero(lung)
+    r0, r1, c0, c1 = int(ys.min()), int(ys.max()), int(xs.min()), int(xs.max())
+    Hl, Wl = r1 - r0 + 1, c1 - c0 + 1
+    cx = 0.5 * (c0 + c1)
+    f: dict[str, float] = {}
+    hull = convex_hull_image(lung)
+    d = hull & ~lung
+    d[: int(r0 + 0.45 * Hl)] = False
+    f["notch"] = float(-(np.nonzero(d)[1].mean() - cx) / Wl) if d.sum() > 0.002 * Hh * W else 0.0
+    cols = lung.any(axis=0)
+    bot = np.where(cols, Hh - 1 - lung[::-1].argmax(axis=0), -1).astype(float)
+    q = max(2, int(0.25 * Wl))
+    f["recess"] = float((bot[c1 - q + 1:c1 + 1].max() - bot[c0:c0 + q].max()) / Hl)
+    lo = slice(int(r0 + 0.55 * Hl), r1 + 1)
+    ic = int(cx)
+    lm_, rm_ = lung[lo, c0:ic], lung[lo, ic:c1 + 1]
+    lv = float(s[lo, c0:ic][lm_].mean()) if lm_.any() else 0.0
+    rv = float(s[lo, ic:c1 + 1][rm_].mean()) if rm_.any() else 0.0
+    f["lowdens"] = lv - rv            # anterior (heart) side denser -> spine on the other side
+    sw = max(2, int(0.10 * W))
+    ls_ = s[r0:r1 + 1, max(0, c0 - sw):c0]
+    rs_ = s[r0:r1 + 1, c1 + 1:min(W, c1 + 1 + sw)]
+    f["bright"] = float((rs_.mean() if rs_.size else 0.0) - (ls_.mean() if ls_.size else 0.0))
+    return f
+
+
+def lateral_orientation(s: np.ndarray, lung: Optional[np.ndarray] = None,
+                        lung_hint: Optional[np.ndarray] = None) -> dict:
+    """Spine side of a lateral chest film without tags -> {'posterior', 'confident', 'score', 'cues'}.
+    `lung`: lung-field mask; if None it is taken from seg_lateral.lung_field (image signal, PSPNet hint as guide).
+    When the cues disagree or are weak the side is still returned (best guess) but `confident` is False:
+    callers must then report the orientation as uncertain and not place spine/sternum priors."""
+    if lung is None or not lung.any():
+        from . import seg_lateral
+        try:
+            r = seg_lateral.lung_field(s, lung_hint if lung_hint is not None and lung_hint.shape == s.shape else None)
+        except Exception:
+            r = None
+        if r is not None and r["mask"].sum() > 0.03 * s.size:
+            lung = r["mask"]
+        elif lung_hint is not None and lung_hint.shape == s.shape and lung_hint.any():
+            lung = lung_hint
+        else:
+            fd = find_single_dark(s)
+            lung = fd["mask"] if fd is not None else None
+    if lung is None or not lung.any():
+        return {"posterior": "right", "confident": False, "score": 0.0, "cues": {}}
+    cues = _orientation_cues(s.astype(np.float32), lung)
+    z = {k: float(np.clip(cues[k] / _ORIENT_SCALE[k], -2.0, 2.0)) for k in _ORIENT_SCALE}
+    score = float(sum(z.values()))
+    sgn = 1.0 if score >= 0 else -1.0
+    agree = sum(1 for v in z.values() if v * sgn > 0.25)
+    against = sum(1 for v in z.values() if v * sgn < -0.25)
+    confident = abs(score) >= _ORIENT_BAND and agree >= 2 and agree > against
+    return {"posterior": "right" if score >= 0 else "left", "confident": bool(confident), "score": score,
+            "cues": z}
+
+
 def segment_chest_lateral(s: np.ndarray, posterior: Optional[str] = None,
                           lung_hint: Optional[np.ndarray] = None) -> Optional[dict[str, np.ndarray]]:
     """posterior in {'left','right'} (image side of the spine) if known from DICOM tags.
@@ -441,16 +514,16 @@ def segment_chest_lateral(s: np.ndarray, posterior: Optional[str] = None,
     ys, xs = np.nonzero(lung)
     r0, r1, c0, c1 = ys.min(), ys.max(), xs.min(), xs.max()
     Hl, Wl = r1 - r0 + 1, c1 - c0 + 1
+    confident = True
     if posterior not in ("left", "right"):
-        sw = max(2, int(0.10 * W))
-        lstrip = s[r0:r1 + 1, max(0, c0 - sw):c0]
-        rstrip = s[r0:r1 + 1, c1 + 1:min(W, c1 + 1 + sw)]
-        lm = lstrip.mean() if lstrip.size else 0.0
-        rm = rstrip.mean() if rstrip.size else 0.0
-        posterior = "left" if lm > rm else "right"
+        # no tag: combined cues (heart notch, posterior recess, anterior density, posterior strip); the old
+        # strip-only rule was right on 50/89 real IU laterals. Uncertain -> no spine/sternum priors.
+        ori = lateral_orientation(s, lung_hint=lung_hint)
+        posterior, confident = ori["posterior"], ori["confident"]
     post_sign = -1 if posterior == "left" else 1       # direction towards posterior
     out: dict[str, np.ndarray] = {"lung_field": lung}
     out["_posterior"] = np.array([0 if posterior == "left" else 1])
+    out["_posterior_conf"] = np.array([1 if confident else 0])
 
     # heart: hull minus lung, lower part, anterior side
     hull = convex_hull_image(lung)
@@ -527,6 +600,10 @@ def segment_chest_lateral(s: np.ndarray, posterior: Optional[str] = None,
     if by_signal is not None:
         out["lung_field"] = by_signal["lung_field"]
         out["diaphragm"] = by_signal["diaphragm"]
+    if not confident:
+        # orientation unknown: the spine/sternum strips would be placed on a guessed side -> leave them out
+        for k in ("spine", "sternum"):
+            out.pop(k, None)
     # priors geométricos nunca são apresentados como medida
     out["_estimativa"] = tuple(k for k in ("spine", "sternum", "heart", "trachea")
                                if k in out and (k in ("spine", "sternum") or found.get("from_hint")))

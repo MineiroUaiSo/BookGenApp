@@ -53,32 +53,68 @@ def test_opacity_group_shows_only_the_strongest(calib):
     assert any("opacidade pulmonar" in e for e in fs["rx.model.consolidation"].evidence)
 
 
-def test_ctr_bands_default_is_legacy(monkeypatch, calib):
-    monkeypatch.delenv("MEDLENS_RX_CTR_BANDS", raising=False)
-    assert F.ctr_bands_mode() == "legacy"
-    assert "rx.cardiomegaly" not in _codes(_row(ctr=0.48)) and "rx.cardiothoracic_ratio_borderline" not in _codes(_row(ctr=0.48))
-    assert _codes(_row(ctr=0.52))["rx.cardiomegaly"].severity == "borderline"
-    assert _codes(_row(ctr=0.56))["rx.cardiomegaly"].severity == "abnormal"
-
-
-def test_ctr_research_bands_pa_and_ap(monkeypatch, calib):
-    monkeypatch.setenv("MEDLENS_RX_CTR_BANDS", "research")
-    assert "rx.cardiothoracic_ratio_borderline" in _codes(_row(ctr=0.47))
+def test_ctr_bands_pa_ap_with_interval(calib):
     assert not _codes(_row(ctr=0.44))
+    f = _codes(_row(ctr=0.47))["rx.cardiothoracic_ratio_borderline"]
+    assert "ICT 0,47 (0,42–0,52)" in f.label and f.severity == "borderline"
     assert _codes(_row(ctr=0.56))["rx.cardiomegaly"].severity == "abnormal"
-    bad = {"rotação": "possível rotação (assimetria 0.4)"}
-    assert _codes(_row(ctr=0.56, quality=bad))["rx.cardiomegaly"].severity == "borderline"
     ap = _codes(_row(ctr=0.58, view="AP"))
     assert "rx.cardiothoracic_ratio_borderline" in ap and "rx.cardiomegaly" not in ap
     assert _codes(_row(ctr=0.62, view="AP"))["rx.cardiomegaly"].severity == "borderline"
 
 
-def test_ctr_bands_from_tuning_file(monkeypatch):
-    monkeypatch.delenv("MEDLENS_RX_CTR_BANDS", raising=False)
-    monkeypatch.setattr(F, "_TUNING", {"ctr_bands": {"mode": "research"}})
-    assert F.ctr_bands_mode() == "research"
-    monkeypatch.setattr(F, "_TUNING", {"ctr_bands": {"mode": "bogus"}})
-    assert F.ctr_bands_mode() == "legacy"
+def test_ctr_interval_widens_with_technique_and_obscured_borders(calib):
+    bad = {"rotação": "possível rotação (assimetria 0.4)"}
+    f = _codes(_row(ctr=0.56, quality=bad))["rx.cardiomegaly"]
+    assert f.severity == "borderline" and "(0,49–0,63)" in f.label          # h 0,05 + 0,02
+    g = _codes(_row({"Effusion": 0.7}, ctr=0.56, quality=bad))              # técnica + bordas: alarga só uma vez
+    assert "(0,49–0,63)" in g["rx.cardiomegaly"].label and g["rx.cardiomegaly"].severity == "borderline"
+    h = _codes(_row({"Effusion": 0.7}, ctr=0.56))["rx.cardiomegaly"]       # derrame 'sugestivo' obscurece bordas
+    assert "(0,49–0,63)" in h.label and h.severity == "borderline"
+
+
+def test_ctr_texts_never_say_normal_or_exclui(calib):
+    for v in (0.30, 0.47, 0.52, 0.58, 0.65):
+        for view in ("PA", "AP"):
+            for f in _codes(_row(ctr=v, view=view)).values():
+                assert "normal" not in f.label.lower() and "exclui" not in f.label
+
+
+def _ped(ctr, age, view="PA", declared=True):
+    r = _row(ctr=ctr, view=view)
+    r["quality"] = {"incidência": f"{view} (tag DICOM)" if declared else f"{view} (estimada)"}
+    ns = E.image_ns(r)
+    ns.age_months = age
+    return {f.code: f for f in F.study_findings([ns])}
+
+
+def test_pediatric_ctr_only_from_60_months_and_declared_pa(calib):
+    for age, view, decl in ((30, "PA", True), (80, "AP", True), (80, "PA", False)):
+        fs = _ped(0.62, age, view, decl)
+        assert "rx.cardiomegaly" not in fs
+        assert fs["rx.cardiothoracic_ratio_not_assessed"].label == "ICT não avaliado nesta faixa etária/incidência"
+    f = _ped(0.52, 80)["rx.cardiothoracic_ratio_borderline"]                 # 5-8 anos: 0,50-0,55
+    assert "0,50–0,55" in f.label and any("PROVISÓRIAS" in e for e in f.evidence)
+    g = _ped(0.58, 80)["rx.cardiomegaly"]
+    assert g.severity == "borderline" and any("requires_physician_validation" in e for e in g.evidence)
+    assert not _ped(0.47, 80)                                                   # < 0,50 aos 5-8 anos
+    assert "rx.cardiothoracic_ratio_borderline" in _ped(0.47, 150)              # > 8 anos: bandas de adulto PA
+
+
+def test_ficha_laudo_show_interval_and_band():
+    from app.rx import ficha as FI, laudo as LA
+    from app.schemas import BodyRegion, RXAnalysis, RXImageAnalysis, RXMeasurement, RXView, Structure
+    st = [Structure(key="heart", label="c", category="heart_vessels", color="#fff", origin="model")]
+    def an(v):
+        img = RXImageAnalysis(instance_id="i", view=RXView.PA, region=BodyRegion.CHEST, image_png_b64="", width=8, height=8,
+                              structures=st, measurements=[RXMeasurement(key="cardiothoracic_ratio", label="ICT", value=v, unit="")],
+                              quality={"rotação": "adequada", "inspiração": "adequada"})
+        return RXAnalysis(study_id="s", images=[img], findings=[])
+    md = LA.render_markdown(LA.build_laudo(an(0.52)))
+    assert "ICT 0,52 (0,47–0,57)" in md and "faixa limítrofe" in md and "exclui" not in md
+    ict = next(x for x in FI.build_ficha(an(0.58)).fatos if x.chave == "ict")
+    assert ict.nivel == FI.Nivel.REGRA and "ICT 0,58 (0,53–0,63)" in ict.ressalvas
+    assert next(x for x in FI.build_ficha(an(0.52)).fatos if x.chave == "ict").nivel == FI.Nivel.MEDIDO
 
 
 def test_ficha_and_laudo_carry_possible_zone():

@@ -58,7 +58,8 @@ def test_ficha_ict_de_modelo_leva_ressalva_de_incerteza(v):
 def test_laudo_ict_baixo_nao_exclui_aumento_da_silhueta():
     a = _analise(_img(0.40))
     md = LA.render_markdown(LA.build_laudo(a))
-    assert "incerteza" in md and "não exclui aumento da silhueta" in md
+    assert "incerteza" in md and "não confirma nem afasta aumento da silhueta" in md
+    assert "ICT 0,40 (0,35–0,45)" in md and "exclui" not in md
     assert "limite clássico" not in md
 
 

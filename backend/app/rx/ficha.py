@@ -11,12 +11,12 @@ from pydantic import BaseModel, ConfigDict
 
 from ..schemas import BodyRegion, Finding, RXAnalysis, RXImageAnalysis, RXView
 from . import calibration as CAL
-from .findings import PATHO_PT, model_threshold
+from .findings import PATHO_PT, ctr_assessment, model_threshold
 from .measure import ICT_INCERTEZA_TXT
 
 VERSAO = "rx_ficha/v1"
 REGIOES = ("pleura", "pulmoes", "mediastino_hilos", "coracao_vasos", "diafragma", "ossos_partes_moles", "dispositivos")
-LIMITE_ICT = 0.50
+LIMITE_ICT = 0.50          # legado (R5); o ICT usa as bandas de measure.CTR_BANDS desde o R6
 ZONAS_COM_FATO = (CAL.ZONE_SUGGESTIVE, CAL.ZONE_POSSIBLE, CAL.ZONE_INDETERMINATE)
 
 
@@ -137,9 +137,15 @@ def _ict(b: _Builder, img: RXImageAnalysis, n: int) -> None:
               ressalvas=("segmentação heurística de baixa confiabilidade",))
         return
     ap = img.view == RXView.AP
-    nivel = Nivel.REGRA if m[0] > LIMITE_ICT else Nivel.MEDIDO
+    a = ctr_assessment(img, float(m[0]))         # bandas aprovadas (R6); pediatria provisória
+    if a.category in ("nao_avaliavel", "nao_avaliado_idade"):
+        b.add("ict", None, Nivel.NAO_AVALIADO, "coracao_vasos", "modelo", n, ressalvas=tuple(a.notes))
+        return
+    nivel = Nivel.REGRA if a.category == "aumentado" else Nivel.MEDIDO
     ress = (("incidência AP magnifica a silhueta cardíaca; não usar para afirmar cardiomegalia",) if ap else ())
-    b.add("ict", m[0], nivel, "coracao_vasos", "modelo", n, fontes=("S6",), ressalvas=ress + (ICT_INCERTEZA_TXT,))
+    faixa = (f"faixa {a.category} ({a.band_text} em {img.view.value})",)
+    b.add("ict", m[0], nivel, "coracao_vasos", "modelo", n, fontes=("S6",),
+          ressalvas=ress + (a.text, *faixa, *a.notes, ICT_INCERTEZA_TXT))
 
 
 _OUTRAS = (  # chave da ficha, medida, região, prefixos de regra, estruturas de origem, nome do tópico

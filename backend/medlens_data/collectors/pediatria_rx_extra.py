@@ -397,11 +397,13 @@ def combined() -> list[dict]:
 
 
 # ------------------------------------------------------------------ candidates
-def _sample(rows: list[dict], per_band: int, seed: int = 11) -> list[dict]:
-    """Per band: images without reference heart, one per patient, mixing sources/labels; prioritise 0-1 / 1-5."""
+def _sample(rows: list[dict], per_band, seed: int = 11) -> list[dict]:
+    """Per band: images without reference heart, one per patient, mixing sources/labels; prioritise 0-1 / 1-5.
+    per_band: int or dict band -> n (a smaller n gives a prefix of the larger sample: same picks)."""
     rnd = random.Random(seed)
     out = []
     for band, _, _ in BANDS:
+        n_band = per_band.get(band, 0) if isinstance(per_band, dict) else per_band
         pool = [r for r in rows if r["extra"]["age_band"] == band and not r["extra"].get("heart_gt", "heart" in r["extra"].get("masks", {}))
                 and r["extra"]["origin_source"] in ("nih_chestxray14", "kermany_guangzhou", "europepmc_figure")]
         by_src = defaultdict(list)
@@ -414,9 +416,9 @@ def _sample(rows: list[dict], per_band: int, seed: int = 11) -> list[dict]:
             by_src[r["extra"]["origin_source"]].append(r)
         srcs = sorted(by_src)
         picked = []
-        while len(picked) < per_band and any(by_src.values()):
+        while len(picked) < n_band and any(by_src.values()):
             for s in srcs:
-                if by_src[s] and len(picked) < per_band:
+                if by_src[s] and len(picked) < n_band:
                     picked.append(by_src[s].pop())
         out += picked
     return out
@@ -512,7 +514,8 @@ def candidates(per_band: int = 30, use_cxas: bool = True) -> dict:
         jp.write_text(json.dumps({"seg_quality": a.quality.get("segmentação", ""), "shape": list(img.shape)}))
         print("pipeline", i + 1, "/", len(sample), r["id"], flush=True)
     if use_cxas:
-        todo = [r for r in sample if r["extra"]["age_band"] in ("0-1a", "1-5a") and not (cdir(r) / "cxas_heart.png").exists()]
+        bands = os.environ.get("MEDLENS_PED_CXAS_BANDS", "0-1a,1-5a").split(",")
+        todo = [r for r in sample if r["extra"]["age_band"] in bands and not (cdir(r) / "cxas_heart.png").exists()]
         for j in range(0, len(todo), 8):
             chunk = todo[j:j + 8]
             cx = run_cxas([(r["id"], load_gray(ALL / r["path"], 1024)) for r in chunk], ALL / "_cxas_tmp" / f"b{j:04d}", batch=8)
@@ -612,6 +615,8 @@ if __name__ == "__main__":
     elif cmd == "combined":
         print(len(combined()), "records")
     elif cmd == "candidates":
-        print(len(candidates(int(sys.argv[2]) if len(sys.argv) > 2 else 30, "--no-cxas" not in sys.argv)), "analysed")
+        arg = sys.argv[2] if len(sys.argv) > 2 else "30"
+        pb = dict(zip([b for b, _, _ in BANDS], map(int, arg.split(",")))) if "," in arg else int(arg)
+        print(len(candidates(pb, "--no-cxas" not in sys.argv)), "analysed")
     else:
         print(__doc__)

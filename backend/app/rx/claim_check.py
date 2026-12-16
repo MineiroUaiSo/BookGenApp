@@ -21,6 +21,7 @@ from typing import Optional
 
 from ..schemas import AIReport, Differential, Finding
 from . import calibration as CAL
+from .measure import CTR_BANDS
 from .findings import model_threshold
 
 CHAVE_REMOVIDAS = "claims_rx_removidas"
@@ -186,7 +187,7 @@ class Fatos:
 
 
 def _afirmacao_ok(t: Topico, f: Fatos) -> bool:
-    if t.nome == "cardiomegalia" and f.medidas.get("cardiothoracic_ratio", 0.0) > 0.50:
+    if t.nome == "cardiomegalia" and f.medidas.get("cardiothoracic_ratio", 0.0) > CTR_BANDS["PA"][1]:   # R6: > 0,55 em PA
         return True
     return f.regra(t.codigos) or any(f.escore_sustenta(p) for p in t.patologias)
 

@@ -12,7 +12,24 @@ de um serviço. Europe PMC (legendas = rótulo fraco) entra só como **externo f
 "teste" do split proposto (`patient_hash` por PMCID, 70% dev) — o registro em `splits.json` é do orquestrador
 (patch `docs/planning/patches/B_splits_europepmc.patch`); até lá as linhas carregam `split_pending=true`.
 
-<!-- B0 -->
+## B0 — Cache IU completo
+
+`backend/bench/rx_round2.py` reescrito (ver Arquivos). Amostra fixa (semente 0): todos os estudos com rótulo-alvo +
+600 `rx.normal` + 300 outros anormais = **1.759 estudos / 3.415 imagens** (bate com a contagem do plano). Contagens por
+rótulo (estudos): normal 600, opacidade 376, cardiomegalia 364, atelectasia 315, consolidação 153, derrame 149, seio
+costofrênico 73, hemicúpula 115, congestão 92, nódulo 51, fratura 40, pneumotórax 26, hérnia hiatal 21.
+
+**Estado: incompleto.** `analyze_image` sem tag com modelos custa ~10 s/imagem só no PSPNet (perfil: 9,6 de 10,4 s
+num núcleo) e a máquina estava com carga 15–21 em 4 núcleos (outros processos); com 2 workers rendeu 3–10
+imagens/min. No fechamento deste log: **421/3.415 imagens em cache, 0 erros (100% `ok` entre as processadas; aceite
+"≥ 95% ok" a reconfirmar no fim)**. A extração continua em segundo plano, retomável
+(`cd backend && python -m bench.rx_round2 extract --source iu --workers 2`; `counts` mostra o andamento). Ordem por
+camadas: frontais de normais/derrame/cardiomegalia → frontais de outros alvos → demais frontais → laterais.
+Mitigação: o B1 usou o **passe rápido só-DenseNet** sobre as 1.890 imagens não laterais (completo); B2/B3/B4 rodaram
+nos **estudos completos** do cache (todas as imagens não laterais processadas), N indicado em cada tabela.
+Achado lateral: 48 imagens frontais pelo manifesto foram classificadas LATERAL pela nossa vista sem tag e 16 caíram
+fora de escopo → 17% dos estudos completos ficaram "sem predição" (lotes C/D).
+
 
 ## B1 — Recalibração dos alertas do modelo (DenseNet TXRV 'all'), com graduação "possível / sugestivo"
 
@@ -88,11 +105,176 @@ Com o desenho enviado (possível a 0,85 + sugestivo a 0,90): 0,663 dos normais s
 "possível" contar como alerta; 0,735 se só "sugestivo" contar (definição do plano). Para ≥ 0,75 só com "sugestivo" é
 preciso espec. ≈ 0,92 por patologia (sens. derrame 0,80, cardiomegalia 0,68, consolidação 0,60).
 
-<!-- B2 -->
+## B2 — Derrame/seio costofrênico por geometria (portão)
 
-<!-- B3 -->
+Features por pulmão a partir das máscaras PSPNet do cache (384 px), lado mais anormal, máximo/mínimo entre frontais;
+direção fixada a priori. Combinação: logística com ≤ 3 features **escolhidas dentro de cada fold** (a seleção nunca vê
+o fold de teste). `python -m bench.rx_rules_eval effusion`:
 
-<!-- B4 -->
+```
+[B2] derrame/seio vs rx.normal: n=222 pos=37 (IU dev, estudos completos com frontal nossa)
+  depth: AUC=0.853 [0.780,0.920] (n=222)
+  corner_fill: AUC=0.483 [0.371,0.601] (n=222)
+  lat_slope: AUC=0.887 [0.814,0.942] (n=222)
+  height_ratio: AUC=0.704 [0.576,0.818] (n=222)
+  hull_deficit: AUC=0.262 [0.170,0.370] (n=222)
+  corner_bright: AUC=0.636 [0.553,0.725] (n=222)
+  regra atual (ângulo >= 95°): sens=0.027 [0.005, 0.138] (1/37) spec=0.995 [0.970, 0.999] (184/185)
+  escore Effusion (DenseNet) no mesmo conjunto: AUC=0.962 [0.923,0.993]
+  combinação (<=3 features escolhidas DENTRO de cada fold; contagem {'lat_slope': 5, 'depth': 5, 'hull_deficit': 4, 'height_ratio': 1}; logística, CV por estudo): AUC=0.854 [0.775,0.922] sens@espec0,90=0.595 [0.435, 0.737] (22/37) espec=0.892 [0.839, 0.929] (165/185)
+  escore + geometria vs só escore (CV, bootstrap pareado por estudo): ΔAUC=+0.040 [+0.000,+0.097]
+  PORTÃO: APROVADO (AUC>=0,80, sens>=0,50 a espec>=0,90 (±0,02; CV) e ΔAUC IC inferior > 0)
+```
+
+Leitura: a regra atual (ângulo ≥ 95°) praticamente não dispara (sens. 1/37); `hull_deficit` teve AUC 0,26 na direção
+a priori (a concavidade normal da cúpula é *maior* que no derrame; invertida seria ~0,74). A combinação passa o portão
+**no limite**: ΔAUC sobre o escore +0,040 com IC inferior +0,0004, em 37 positivos de um cache parcial, e sem a revisão
+visual de 10 FN/10 FP que o plano exige. **Decisão: não adotada**; `costophrenic_demoted` mantido e o bloco
+`costophrenic_rule` do `rx_thresholds.json` atualizado com o N novo. Reavaliar quando o cache completar (≈ 220
+estudos com derrame/seio) e após os overlays (ids dos FN/FP saem em `--json`, fora do git).
+
+
+## B3 — "Sem alertas" em exames normais, sem esconder achados
+
+Alerta = qualquer achado exceto técnica, "indeterminado" e severidade "normal" (inclui "possível" e ICT limítrofe);
+"definição do plano" = `abnormal` ou modelo "sugestivo". Estudos completos do cache, achados recalculados com o código
+de produção.
+
+Antes (calibração antiga; regras e bandas de ICT já as do R6 — ver decomposição abaixo):
+```
+[B3 /tmp/claude-0/-home-user-BookGenApp/d65075c3-279f-5e29-8e52-e5fc7d943314/scratchpad/b/tuning_old/default] estudos=364 sem predição=0.170 [0.135, 0.212] (62/364)
+  rx.normal sem alerta (qualquer achado exceto técnica/indeterminado): 0.524 [0.453, 0.594] (98/187)
+  rx.normal sem achado abnormal / rx.model.* (definição do plano): 0.850 [0.792, 0.894] (159/187)
+  disparos em normais: rx.cardiothoracic_ratio_borderline 66, rx.model.atelectasis 15, rx.tracheal_deviation 12, rx.model.cardiomegaly 8, rx.model.pneumonia 6, rx.model.consolidation 5, rx.model.effusion 4, rx.hemidiaphragm_elevation_right 4, rx.hemidiaphragm_elevation_left 2, rx.cardiomegaly 1, rx.costophrenic_blunting_right 1, rx.lung_volume_asymmetry 1
+  alvo derrame: silencioso=0.079 [0.027, 0.208] (3/38) coberto=0.842 [0.696, 0.926] (32/38) sem predição=19
+  alvo cardiomegalia: silencioso=0.000 [0.000, 0.047] (0/78) coberto=0.987 [0.931, 0.998] (77/78) sem predição=25
+  alvo consolidacao: silencioso=0.000 [0.000, 0.194] (0/16) coberto=0.688 [0.444, 0.858] (11/16) sem predição=5
+  alvo atelectasia: silencioso=0.000 [0.000, 0.138] (0/24) coberto=0.792 [0.595, 0.908] (19/24) sem predição=8
+  alvo pneumotorax: silencioso=0.000 [0.000, 0.562] (0/3) coberto=0.000 [0.000, 0.562] (0/3) sem predição=0
+  alvo hemicupula: silencioso=0.000 [0.000, 0.354] (0/7) coberto=0.714 [0.359, 0.918] (5/7) sem predição=4
+  alvo congestao: silencioso=0.000 [0.000, 0.204] (0/15) coberto=0.067 [0.012, 0.298] (1/15) sem predição=8
+  outros anormais sem alerta: 0.200 [0.036, 0.624] (1/5)
+```
+Depois (calibração reajustada **em 4 folds e aplicada no 5º**, limiar traqueal novo, bandas de ICT aprovadas):
+```
+[B3 CV refit spec_possible=0.85/default] estudos=363 sem predição=0.171 [0.136, 0.213] (62/363)
+  rx.normal sem alerta (qualquer achado exceto técnica/indeterminado): 0.524 [0.453, 0.594] (98/187)
+  rx.normal sem achado abnormal / rx.model.* (definição do plano): 0.840 [0.780, 0.885] (157/187)
+  disparos em normais: rx.cardiothoracic_ratio_borderline 66, rx.model.atelectasis 23, rx.model.cardiomegaly 16, rx.model.pneumonia 9, rx.model.effusion 9, rx.tracheal_deviation 5, rx.model.consolidation 5, rx.hemidiaphragm_elevation_right 4, rx.hemidiaphragm_elevation_left 2, rx.cardiomegaly 1, rx.lung_volume_asymmetry 1, rx.costophrenic_blunting_right 1
+  alvo derrame: silencioso=0.079 [0.027, 0.208] (3/38) coberto=0.868 [0.727, 0.942] (33/38) sem predição=19
+  alvo cardiomegalia: silencioso=0.000 [0.000, 0.048] (0/77) coberto=1.000 [0.952, 1.000] (77/77) sem predição=25
+  alvo consolidacao: silencioso=0.000 [0.000, 0.194] (0/16) coberto=0.688 [0.444, 0.858] (11/16) sem predição=5
+  alvo atelectasia: silencioso=0.000 [0.000, 0.138] (0/24) coberto=0.875 [0.690, 0.957] (21/24) sem predição=8
+  alvo pneumotorax: silencioso=0.000 [0.000, 0.562] (0/3) coberto=0.000 [0.000, 0.562] (0/3) sem predição=0
+  alvo hemicupula: silencioso=0.000 [0.000, 0.354] (0/7) coberto=0.714 [0.359, 0.918] (5/7) sem predição=4
+  alvo congestao: silencioso=0.000 [0.000, 0.204] (0/15) coberto=0.067 [0.012, 0.298] (1/15) sem predição=8
+  outros anormais sem alerta: 0.200 [0.036, 0.624] (1/5)
+```
+
+Decomposição em `rx.normal` (184 estudos com frontal nossa, mesmo recorte): sem nenhum alerta —
+calibração antiga + regra de ICT do R5 (> 0,50): **0,745 [0,677–0,802]**; calibração nova (CV) + ICT do R5:
+0,685 [0,614–0,748]; calibração nova + **bandas aprovadas** (limítrofe 0,45–0,55 em PA): **0,505 [0,434–0,577]**. Só
+regras geométricas (sem modelo e sem ICT): 0,908 [0,857–0,942]. O maior consumidor de "normais sem alerta" passou a ser
+a faixa limítrofe do ICT (66/187 = 35% dos normais IU; o ICT de modelo tem mediana 0,438 nos normais); depois os alertas do modelo
+(orçamento na seção B1). Alvos "silenciosos" (nada aparece) não subiram: derrame 3/38 nos dois, os demais 0.
+Meta "normais sem alerta ≥ 0,75": **não atingida**; com a definição do plano: 0,840 [0,780–0,885] (meta atingida).
+
+**B3-(2) regras geométricas vs percentil dos normais** (`python -m bench.rx_rules_eval geom`):
+```
+[B3-geom] normais com frontal: 187 (limiar proposto = percentil 97,5 dos normais nos 4 folds de treino)
+  costophrenic_angle_max: atual 95.0 dispara em 0.005 [0.001, 0.030] (1/187); p95=56.70 p97,5=59.00 -> disparo CV 0.021 [0.008, 0.054] (4/187)
+  mediastinal_width_ratio: atual 30.0 dispara em 0.000 [0.000, 0.020] (0/187); p95=9.47 p97,5=9.73 -> disparo CV 0.027 [0.011, 0.061] (5/187)
+  tracheal_deviation_abs_pct: atual 3.0 dispara em 0.064 [0.037, 0.109] (12/187); p95=3.37 p97,5=4.07 -> disparo CV 0.032 [0.015, 0.068] (6/187)
+  hemidiaphragm_left_high_pct: atual 5.0 dispara em 0.011 [0.003, 0.038] (2/187); p95=2.09 p97,5=2.60 -> disparo CV 0.032 [0.015, 0.068] (6/187)
+  hemidiaphragm_right_high_pct: atual 14.0 dispara em 0.021 [0.008, 0.054] (4/187); p95=10.81 p97,5=13.11 -> disparo CV 0.027 [0.011, 0.061] (5/187)
+  lung_area_ratio_low: atual -0.55 dispara em 0.000 [0.000, 0.020] (0/187); p95=-0.94 p97,5=-0.93 -> disparo CV 0.037 [0.018, 0.075] (7/187)
+  lung_area_ratio_high: atual 1.3 dispara em 0.005 [0.001, 0.030] (1/187); p95=1.18 p97,5=1.21 -> disparo CV 0.032 [0.015, 0.068] (6/187)
+  rótulo hemicúpula elevada (n=7): regra atual sens=0.714 [0.359, 0.918] (5/7)
+```
+Adotado só onde o limiar atual dispara mais que o percentil 97,5: **desvio traqueal 3,0% → 4,1%** (`geometric_rules`
+no `rx_thresholds.json`; disparo em normais 12/187 → 5/187). As demais já disparam ≤ 2,5% dos normais; baixar os
+limiares para o p97,5 só criaria alertas sem alvo validado (o mediastino em % nunca passa de ~10% no IU: o corte de
+30% não mede o que diz — pendência de medida, não de limiar). Técnica como observação (`severity="normal"`): **não
+mudado** — a contagem de arcos marca "inspiração possivelmente insuficiente" em 82% (151/185) das frontais normais;
+o problema é o sinal, não a severidade (pendência).
+
+
+## B4 — ICT: bandas aprovadas (PA × AP), intervalo e pediatria
+
+**Decisão do dono (2026-12-16, repassada pelo orquestrador): bandas de `docs/research/ict_faixa_cinzenta.md` passam a
+ser o PADRÃO.** Implementado em `measure.assess_ctr` (fonte única usada por `findings`, `ficha`, `laudo`,
+`claim_check`):
+
+| Grupo | Esperado (sem achado) | Limítrofe → `rx.cardiothoracic_ratio_borderline` (borderline) | Aumentado → `rx.cardiomegaly` |
+|---|---|---|---|
+| Adulto PA (ou sem tag, PA assumida) | < 0,45 | 0,45–0,55 | > 0,55: `abnormal` com técnica adequada e bordas livres; senão `borderline` |
+| Adulto AP | < 0,50 | 0,50–0,60 | > 0,60: sempre `borderline` ("AP magnifica; conferir em PA/perfil") |
+| Pediatria 5–8 anos, PA declarada (PROVISÓRIO) | < 0,50 | 0,50–0,55 | > 0,55: `borderline`; evidência `requires_physician_validation` |
+| Pediatria > 8 anos, PA declarada (PROVISÓRIO) | < 0,45 | 0,45–0,55 | > 0,55: `borderline` |
+| Pediatria < 60 meses, ou AP, ou PA não declarada | — | — | "ICT não avaliado nesta faixa etária/incidência" (`rx.cardiothoracic_ratio_not_assessed`, severidade `normal`) |
+
+Intervalo sempre exibido: "ICT 0,52 (0,47–0,57)", h = max(0,03; 2,05 × MAE validado 0,025) = 0,05; **+0,02 (uma vez)**
+com rotação e/ou bordas possivelmente obscurecidas (Effusion/Consolidation em zona "sugestivo"). Desvios do pedido,
+por evidência: (1) **inspiração não alarga** — a contagem de arcos marca "possivelmente insuficiente" em 82% (151/185)
+das frontais `rx.normal` do IU; (2) **"não avaliável" automático não foi ligado** — com técnica + bordas como gatilho,
+49 de 75 imagens de cardiomegalia viravam "não avaliável" (o ICT sumiria justamente onde importa); o ramo existe em
+`assess_ctr` mas nenhum gatilho o usa. Textos: nunca "normal" nem "exclui" ("não confirma nem afasta aumento da
+silhueta cardíaca", isento no léxico). Pediatria: `findings` lê `age_months` por `getattr` (o campo em `schemas.py` e os
+ganchos de `analyze.py` ficam com o integrador); "PA declarada" = `img.view_declared` (se o integrador criar) ou
+`quality["incidência"]` com "tag DICOM". `age_bands.py` (protótipo da trilha pediátrica) não foi alterado nem usado:
+as bandas pediátricas vêm do documento de pesquisa, como pedido.
+
+Medida (IU dev, estudos completos do cache; "antes_R5" = regra até hoje reexpressa só como linha de base):
+```
+[B4] ICT de modelo (máx. das frontais nossas) vs rótulo cardiomegalia x rx.normal: n=269 pos=79 AUC=0.915 [0.872,0.953]
+  corte 0.45: sens=0.962 [0.894, 0.987] (76/79) espec=0.611 [0.540, 0.677] (116/190)
+  corte 0.47: sens=0.886 [0.797, 0.939] (70/79) espec=0.747 [0.681, 0.804] (142/190)
+  corte 0.50: sens=0.772 [0.668, 0.851] (61/79) espec=0.911 [0.861, 0.943] (173/190)
+  corte 0.53: sens=0.582 [0.472, 0.685] (46/79) espec=0.989 [0.962, 0.997] (188/190)
+  corte 0.55: sens=0.380 [0.281, 0.490] (30/79) espec=0.995 [0.971, 0.999] (189/190)
+  corte 0.60: sens=0.101 [0.052, 0.187] (8/79) espec=1.000 [0.980, 1.000] (190/190)
+  corte a espec 0,90 (CV): sens=0.785 [0.682, 0.861] (62/79) espec=0.895 [0.843, 0.931] (170/190)
+  antes_R5: limítrofe-ou-aumentado sens=0.772 [0.668, 0.851] (61/79) espec=0.911 [0.861, 0.943] (173/190) | aumentado(abnormal) sens=0.291 [0.203, 0.399] (23/79) espec=0.995 [0.971, 0.999] (189/190)
+  bandas_R6: limítrofe-ou-aumentado sens=0.949 [0.877, 0.980] (75/79) espec=0.647 [0.577, 0.712] (123/190) | aumentado(abnormal) sens=0.038 [0.013, 0.106] (3/79) espec=0.995 [0.971, 0.999] (189/190)
+  antes_R5_sem_heuristica_ap: limítrofe-ou-aumentado sens=0.772 [0.668, 0.851] (61/79) espec=0.911 [0.861, 0.943] (173/190) | aumentado(abnormal) sens=0.405 [0.304, 0.515] (32/79) espec=0.995 [0.971, 0.999] (189/190)
+  bandas_R6_sem_heuristica_ap: limítrofe-ou-aumentado sens=0.962 [0.894, 0.987] (76/79) espec=0.600 [0.529, 0.667] (114/190) | aumentado(abnormal) sens=0.051 [0.020, 0.123] (4/79) espec=0.995 [0.971, 0.999] (189/190)
+  incidência AP estimada (sem tag) em normais IU (manifesto: PA): 0.179 [0.131, 0.240] (34/190); em cardiomegalia: 0.215 [0.139, 0.318] (17/79)
+  ... dos quais pela heurística de escápulas: 0.179 [0.131, 0.240] (34/190)
+```
+
+Leitura para o dono: as bandas aprovadas trocam especificidade por sensibilidade — "limítrofe ou aumentado" vai de
+sens. 0,77/espec. 0,91 (corte 0,50) para **0,95/0,65**; meta do plano (sens ≥ 0,75 a espec ≥ 0,85) era atendida pelo
+corte antigo e não pelas bandas. "Aumentado" (`abnormal`) fica raro (3/79), porque em PA exige técnica adequada e
+bordas livres (no IU: rotação marcada em 35% dos normais; derrame "sugestivo" comum na cardiomegalia) e porque a
+heurística de escápulas chama de AP 18% dos normais PA. Espec. de "aumentado" 0,995 (meta ≥ 0,95: ok). O ICT de modelo
+por si tem AUC 0,915 [0,872–0,953] e mediana 0,438 nos normais (40% ≥ 0,45).
+
+**Heurística AP por escápulas:** marca AP em **0,179 [0,131–0,240] (34/190)** dos normais IU (todos PA pelo protocolo)
+> 10% → pela regra do plano, remover. Patch `B_analyze_ap_scapula_off.patch` (desliga por padrão). Efeito simulado:
+"aumentado" sens. 0,291 → 0,405 com a regra R5; com as bandas R6, 0,038 → 0,051 e espec. de limítrofe-ou-aumentado
+0,647 → 0,600 (mais PA = banda mais baixa). Sem padrão-ouro AP no IU, a sensibilidade da heurística para AP verdadeiro
+não foi medida (o EPMC tem legendas AP/PA, mas o cache completo dessas figuras não foi feito).
+
+**B4-(2) correção de viés na largura torácica/borda esquerda (JSRT/Montgomery): não feito** (sem tempo de máquina).
+
+## Comandos (de `backend/`, nesta ordem)
+
+```
+python -m bench.rx_round2 counts --source iu
+python -m bench.rx_round2 scores  --source iu   --workers 1        # 1.890 imagens, ~25 min nesta máquina
+python -m bench.rx_round2 extract --source iu   --workers 2        # B0 completo: em andamento (retomável)
+python -m bench.rx_round2 scores  --source epmc --workers 2        # 412 figuras de tórax, parte teste
+python -m bench.rx_rules_eval calib --n-boot 500 --write           # B1 -> data/bench/rx_round2/tuning_new (copiado p/ bench/tuning)
+python -m bench.rx_rules_eval calib --n-boot 100 --all-pathologies --out-dir /tmp/x   # avaliação das curvas não enviadas
+python -m bench.rx_rules_eval epmc --config ../data/bench/rx_round2/tuning_new
+python -m bench.rx_rules_eval effusion
+python -m bench.rx_rules_eval normals --config <dir com os tuning antigos>   # "antes" (git show HEAD:backend/bench/tuning/...)
+python -m bench.rx_rules_eval normals --cv --out-dir /tmp/cv                 # "depois", calibração reajustada por fold
+python -m bench.rx_rules_eval geom
+python -m bench.rx_rules_eval ctr
+```
+Ao completar o cache: rerodar `effusion`, `normals`, `geom`, `ctr` (números de B2–B4 mudam de N; B1 não depende do cache).
+
 
 ## Externo fraco — Europe PMC (figuras de tórax não laterais, parte "teste", 1 execução, descritivo)
 
@@ -130,15 +312,23 @@ Código (lote B, exclusivos ou permitidos pelo plano):
 - `backend/bench/tune_rx_thresholds.py` — `IU_RAW_TARGET`/`is_pos`/`is_normal` (rótulos crus do IU), `tune(..., pathologies)`.
 - `backend/bench/tuning/rx_calibration.json` (v2, 5 patologias, com `raw_possible`) e `rx_thresholds.json` (novos pontos).
 - `backend/app/rx/calibration.py` — `ZONE_POSSIBLE`, `ALERT_ZONES`; arquivo sem `raw_possible` = 3 zonas antigas.
-- `backend/app/rx/findings.py` — rótulo "Possível X (≈ p%)"; grupo de opacidade num achado; **bandas de ICT da pesquisa
-  atrás de flag** (`MEDLENS_RX_CTR_BANDS=research` ou `ctr_bands.mode` no `rx_thresholds.json`; **padrão `legacy`** =
-  comportamento atual; código novo `rx.cardiothoracic_ratio_borderline` só no modo research); limiares das regras
-  geométricas lidos de `geometric_rules` (padrões = constantes antigas).
-- `backend/app/rx/ficha.py` (`ZONAS_COM_FATO` inclui "possivel"), `backend/app/rx/laudo.py` ("possivel" sai como
-  "possível", igual a "sugestivo"), `backend/app/rx/claim_check.py` (as duas zonas de alerta sustentam a menção) —
-  uma linha cada, consequência direta da zona nova.
-- Testes: `backend/tests/test_rx_findings_r6.py` (novo, 15 testes); `test_rx_calibration.py` (arquivo enviado pode ter
-  pneumotórax só com ≥ 20 positivos; `raw_low ≤ raw_possible ≤ raw_high`).
+- `backend/app/rx/measure.py` — `assess_ctr`/`CtrAssessment`, `CTR_BANDS`, `PED_BANDS`, `ict_half_width` (bandas
+  aprovadas, intervalo, pediatria provisória); `normal_range` do ICT com as bandas.
+- `backend/app/rx/findings.py` — rótulo "Possível X (≈ p%)"; grupo de opacidade num achado; **ICT por bandas (padrão)**
+  com intervalo (`ctr_assessment`, `_ctr_findings`; códigos novos `rx.cardiothoracic_ratio_borderline` e
+  `rx.cardiothoracic_ratio_not_assessed`); ramo pediátrico (parte `findings.py` de `pediatria_hooks.patch`, reescrita
+  sobre as bandas do documento); limiares das regras geométricas lidos de `geometric_rules` (padrões = constantes
+  antigas; enviado: desvio traqueal 4,1%).
+- `backend/app/rx/ficha.py` (`ZONAS_COM_FATO` inclui "possivel"; fato `ict` por banda: REGRA só em "aumentado",
+  ressalvas com o intervalo e a faixa; NAO_AVALIADO na pediatria fora da faixa), `backend/app/rx/laudo.py` (frases do
+  ICT por banda com intervalo, em `_ict_clausula`; "possivel" sai como "possível"), `backend/app/rx/claim_check.py`
+  (zonas de alerta sustentam a menção; cardiomegalia sustentada por ICT > 0,55), `backend/app/rx/laudo_validate.py`
+  (constantes 0,45/0,55/0,60/0,02 e limites do intervalo do ICT têm lastro), `backend/app/rx/descricao_ia.py` (regra
+  (4) do prompt com bandas/intervalo, sem "exclui"), `backend/app/llm/validate.py` (`_ctr_cardiomegaly`: > 0,55).
+- Testes: `backend/tests/test_rx_findings_r6.py` (novo, 17 testes: zona possível, grupo de opacidade, bandas PA/AP,
+  intervalo/alargamento, pediatria, ficha/laudo, claim_check, regras geométricas, folds B0); `test_rx_calibration.py`
+  (pneumotórax só com ≥ 20 positivos; `raw_low ≤ raw_possible ≤ raw_high`); `test_rx_findings_ict.py` e
+  `test_rx_ict_incerteza.py` atualizados para as bandas aprovadas (0,55 → limítrofe; "não confirma nem afasta").
 
 Patches para o orquestrador (arquivos compartilhados; **não aplicados**):
 - `docs/planning/patches/B_splits_europepmc.patch` — registra `europepmc_rx` (`patient_hash` por `^(PMC\d+)`, 70% dev).

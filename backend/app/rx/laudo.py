@@ -109,24 +109,54 @@ def _qualidade(f: Ficha) -> list[Frase]:
     return out
 
 
+def _ict_info(x) -> tuple[str, str, str]:
+    """(texto 'ICT 0,52 (0,47–0,57)', categoria, faixa '0,45–0,55') a partir das ressalvas do fato (ficha R6)."""
+    txt = next((r for r in x.ressalvas if r.startswith("ICT ")), f"ICT {_n(float(x.valor))}" if x.valor is not None else "ICT")
+    cat, faixa = "", ""
+    for r in x.ressalvas:
+        if r.startswith("faixa "):
+            cat = r.split()[1]
+            faixa = r[r.find("(") + 1:r.find(" em ")] if "(" in r else ""
+    return txt, cat, faixa
+
+
+def _ict_clausula(x) -> tuple[str, Nivel]:
+    """Oração do ICT (sem sujeito inicial maiúsculo) por banda; nunca 'normal' nem 'exclui'."""
+    if x.nivel == Nivel.NAO_AVALIADO:
+        motivo = next((r for r in x.ressalvas if "não avaliado" in r or "não avaliável" in r), None)
+        if motivo:
+            return f"o índice cardiotorácico não foi avaliado ({motivo})", Nivel.NAO_AVALIADO
+        return "a silhueta cardíaca não foi medida com confiança (segmentação de baixa confiabilidade)", Nivel.NAO_AVALIADO
+    txt, cat, faixa = _ict_info(x)
+    if any("PROVISÓRIAS" in r for r in x.ressalvas):
+        txt += ", bandas pediátricas provisórias pendentes de validação por médico"
+    ap = any("magnifica" in r for r in x.ressalvas)
+    if ap and x.nivel == Nivel.REGRA:
+        return (f"em incidência AP o índice cardiotorácico ({txt}) está acima de 0,60, corte para AP, o que sugere aumento da "
+                "silhueta cardíaca; a incidência magnifica o coração, conferir em PA ou perfil", Nivel.REGRA)
+    if ap:
+        return (f"em incidência AP, que magnifica a silhueta cardíaca, o índice cardiotorácico ({txt}) não deve ser usado para "
+                "afirmar cardiomegalia", Nivel.REGRA)
+    if x.nivel == Nivel.REGRA:
+        return (f"o índice cardiotorácico ({txt}) está acima de {faixa.split('–')[-1] or '0,55'}, o que sugere aumento da silhueta "
+                "cardíaca (critério de acurácia limitada; correlacionar), com incerteza de ±0,05 e podendo estar subestimado",
+                Nivel.REGRA)
+    if cat == "limitrofe":
+        return (f"o índice cardiotorácico ({txt}) está na faixa limítrofe ({faixa}), com incerteza de ±0,05 e podendo estar "
+                "subestimado; não confirma nem afasta aumento da silhueta cardíaca", Nivel.MEDIDO)
+    return (f"o índice cardiotorácico ({txt}) está abaixo da faixa de atenção, com incerteza de ±0,05 e podendo estar "
+            "subestimado; não confirma nem afasta aumento da silhueta cardíaca", Nivel.MEDIDO)
+
+
 def _frase_fato(x) -> tuple[str, Nivel]:
     """Texto e nível da frase de uma medida da ficha."""
     rotulo = _ROTULO.get(x.chave, x.chave)
+    if x.chave == "ict":
+        t, nv = _ict_clausula(x)
+        return t[0].upper() + t[1:] + ".", nv
     if x.nivel == Nivel.NAO_AVALIADO:
-        if x.chave == "ict":
-            return "Silhueta cardíaca não medida com confiança (segmentação de baixa confiabilidade).", Nivel.NAO_AVALIADO
         return f"{rotulo} não medido com confiança (segmentação de baixa confiabilidade).", Nivel.NAO_AVALIADO
     v, regra = float(x.valor), x.nivel == Nivel.REGRA
-    if x.chave == "ict":
-        if any("magnifica" in r for r in x.ressalvas):
-            return (f"ICT {_n(v)} em AP: a incidência magnifica o coração; não usar para afirmar cardiomegalia.",
-                    Nivel.REGRA)
-        if regra:
-            return (f"Índice cardiotorácico medido {_n(v)}, acima de 0,50: sugere aumento da silhueta cardíaca "
-                    "(critério de acurácia limitada; correlacionar). Medida com incerteza de ±0,05; pode estar "
-                    "subestimada.", Nivel.REGRA)
-        return (f"Índice cardiotorácico medido {_n(v)}, com incerteza (±0,05; pode estar subestimado): "
-                "não exclui aumento da silhueta cardíaca.", Nivel.MEDIDO)
     base = {
         "mediastino_largura_pct": f"Largura do mediastino medida {_n(v, 0)}% da largura torácica",
         "mediastino_largura_mm": f"Largura do mediastino medida {_n(v, 0)} mm",
@@ -290,19 +320,7 @@ def _oracao_qualidade(f: Ficha) -> tuple[str, tuple[str, ...]]:
 
 
 def _oracao_ict(x) -> tuple[str, tuple[str, ...]]:
-    if x.nivel == Nivel.NAO_AVALIADO:
-        return (f"{_PREFIXO_ICT}, a silhueta cardíaca não foi medida com confiança (segmentação de baixa confiabilidade).",
-                (x.id,))
-    v = float(x.valor)
-    if any("magnifica" in r for r in x.ressalvas):
-        return (f"{_PREFIXO_ICT}, em incidência AP, que magnifica a silhueta cardíaca, o índice cardiotorácico de {_n(v)} "
-                "não deve ser usado para afirmar cardiomegalia.", (x.id,))
-    if x.nivel == Nivel.REGRA:
-        return (f"{_PREFIXO_ICT}, o índice cardiotorácico foi medido em {_n(v)}, acima de 0,50, o que sugere aumento da silhueta cardíaca "
-                "(critério de acurácia limitada; correlacionar), com incerteza de ±0,05 e podendo estar subestimado.",
-                (x.id,))
-    return (f"{_PREFIXO_ICT}, o índice cardiotorácico foi medido em {_n(v)}, com incerteza (±0,05; pode estar subestimado), "
-            "o que não exclui aumento da silhueta cardíaca.", (x.id,))
+    return f"{_PREFIXO_ICT}, {_ict_clausula(x)[0]}.", (x.id,)
 
 
 def _oracao_regiao(regiao: str, fatos: list) -> tuple[str, tuple[str, ...]] | None:
@@ -353,10 +371,7 @@ def _oracao_impressao(f: Ficha, impressao: Secao) -> tuple[str, tuple[str, ...]]
     clausulas, ids, vistos = [], [], set()
     for x in regras:
         if x.chave == "ict":
-            ap = any("magnifica" in r for r in x.ressalvas)
-            c = (f"o índice cardiotorácico de {_n(float(x.valor))} em AP não deve ser usado para afirmar cardiomegalia, pois a "
-                 "incidência magnifica o coração" if ap else f"o índice cardiotorácico de {_n(float(x.valor))}, acima de 0,50, "
-                 "sugere aumento da silhueta cardíaca (critério de acurácia limitada)")
+            c = _ict_clausula(x)[0]
         else:
             sujeito, part, valor = _MEDIDA_ORACAO[x.chave]
             if x.chave == "traqueia_desvio_pct":

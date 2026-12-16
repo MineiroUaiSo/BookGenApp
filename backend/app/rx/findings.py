@@ -8,6 +8,7 @@ from typing import Optional
 
 from ..schemas import BodyRegion, Finding, Reference, RXImageAnalysis, RXMeasurement, RXView
 from . import calibration as CAL
+from . import measure as MEAS
 
 REF_FELSON = Reference(id="felson_2025", source="Felson's Principles of Chest Roentgenology — silhueta cardiomediastinal, diafragma e pleura",
                        note="critérios clássicos de tamanho cardíaco (ICT) e contornos")
@@ -48,42 +49,6 @@ def model_threshold(pathology: str) -> float:
         return float(t.get("thresholds", {}).get(pathology, t.get("default", MODEL_THRESHOLD)))
     except (TypeError, ValueError):
         return MODEL_THRESHOLD
-
-
-# ICT bands (R6, B4). "legacy" (default) = current behaviour: PA > 0,50 borderline / >= 0,55 abnormal, AP > 0,50
-# borderline. "research" = bands of docs/research/ict_faixa_cinzenta.md §3.2 (PA limítrofe 0,45-0,55, aumentado > 0,55;
-# AP limítrofe 0,50-0,60, > 0,60 sugere aumento, never 'abnormal'). NOT approved by the owner yet: opt-in only, via
-# MEDLENS_RX_CTR_BANDS=research or {"ctr_bands": {"mode": "research"}} in rx_thresholds.json.
-CTR_BANDS_RESEARCH = {"PA": (0.45, 0.55), "AP": (0.50, 0.60)}
-
-
-def ctr_bands_mode() -> str:
-    env = os.environ.get("MEDLENS_RX_CTR_BANDS", "").strip().lower()
-    if env in ("legacy", "research"):
-        return env
-    mode = str((_tuning().get("ctr_bands") or {}).get("mode", "legacy")).lower()
-    return mode if mode in ("legacy", "research") else "legacy"
-
-
-def _ctr_research(v: float, ap: bool, vname: str, tag: str, ev: list[str], c: float, tech_ok: bool) -> list[Finding]:
-    lo, hi = CTR_BANDS_RESEARCH["AP" if ap else "PA"]
-    vt = f"{v:.2f}".replace(".", ",")
-    lot, hit = f"{lo:.2f}".replace(".", ","), f"{hi:.2f}".replace(".", ",")
-    if v > hi:
-        if ap:
-            return [Finding(code="rx.cardiomegaly", label=f"Sugere aumento da silhueta cardíaca (ICT > {hit} em AP) — AP magnifica; confirmar em PA/perfil",
-                            severity="borderline", evidence=ev + [f"ICT {vt} acima de {hit} (corte de AP; o corte de 0,50 de PA não vale em AP)"],
-                            references=[REF_FELSON, REF_SQUIRE], confidence=c * 0.8)]
-        return [Finding(code="rx.cardiomegaly", label=f"Sugere aumento da silhueta cardíaca (ICT > {hit} em PA)",
-                        severity="abnormal" if tech_ok else "borderline",
-                        evidence=ev + ([] if tech_ok else ["limitação técnica (rotação/inspiração) pode alargar a silhueta"]),
-                        references=[REF_FELSON, REF_SQUIRE], confidence=c)]
-    if v >= lo:
-        return [Finding(code="rx.cardiothoracic_ratio_borderline",
-                        label=f"Índice cardiotorácico na faixa limítrofe ({lot}–{hit} em {vname}): não permite afirmar nem excluir aumento da silhueta cardíaca",
-                        severity="borderline", evidence=ev + ["incerteza da estimativa automática ≈ ±0,05; conferir manualmente e correlacionar com perfil e clínica"],
-                        references=[REF_FELSON, REF_SQUIRE], confidence=round(c * 0.6, 2))]
-    return []
 
 
 # Geometric rule thresholds (R6 B3): defaults = the historical constants; rx_thresholds.json "geometric_rules" may
@@ -139,6 +104,51 @@ def _fmt_unit(m: RXMeasurement) -> str:
     return f"{m.value:g} {m.unit}".strip() if m.unit else f"{m.value:g}"
 
 
+def ctr_assessment(img: RXImageAnalysis, v: float):
+    """Banda do ICT desta imagem (measure.assess_ctr): adulto PA/AP aprovadas pelo dono; pediatria provisória quando a
+    análise traz idade (`age_months`, preenchido pelo integrador). PA declarada = tag/declaração, não estimativa."""
+    zones = {k: CAL.zone(k, sc) for k, sc in (img.model_scores or {}).items()}
+    age = getattr(img, "age_months", None)
+    declared = bool(getattr(img, "view_declared", False)) or "tag DICOM" in (img.quality or {}).get("incidência", "")
+    return MEAS.assess_ctr(v, img.view.value, img.quality, zones, age, declared)
+
+
+def _ctr_findings(img: RXImageAnalysis, v: float, vname: str, tag: str) -> list[Finding]:
+    """ICT de modelo por bandas (docs/research/ict_faixa_cinzenta.md, aprovado 2026-12-16). Esperado: sem achado (H1:
+    nunca 'normal'); a medida com intervalo segue na ficha/laudo. Nunca 'normal' nem 'exclui'."""
+    a = ctr_assessment(img, v)
+    c = _origin_conf(img, "heart", 0.7, 0.45)
+    ap = img.view == RXView.AP
+    ev = [f"{a.text} (incidência {vname}{tag}); intervalo = ±{MEAS._br(a.h)} (incerteza do ICT de modelo; a máscara do "
+          "coração pode estar subestimada)"] + a.notes
+    refs = [REF_FELSON, REF_SQUIRE]
+    if a.category == "nao_avaliado_idade":
+        return [Finding(code="rx.cardiothoracic_ratio_not_assessed", label="ICT não avaliado nesta faixa etária/incidência",
+                        severity="normal", evidence=a.notes + ["valores de referência pediátricos pendentes de validação por médico"],
+                        references=refs, confidence=0.2)]
+    if a.category == "nao_avaliavel":
+        return [Finding(code="rx.cardiothoracic_ratio_not_assessed", label=f"ICT não avaliável nesta imagem ({a.text})",
+                        severity="normal", evidence=ev, references=refs, confidence=0.2)]
+    if a.pediatric:
+        ev.append("requires_physician_validation: bandas pediátricas provisórias (P-CLIN-1)")
+    hi = f"{a.band[1]:.2f}".replace(".", ",")
+    if a.category == "aumentado":
+        if ap:
+            return [Finding(code="rx.cardiomegaly", label=f"Sugere aumento da silhueta cardíaca ({a.text}, acima de {hi} em AP) — AP magnifica; confirmar em PA/perfil",
+                            severity="borderline", evidence=ev + ["em AP o ICT é superestimado (≈ +0,075); o corte de 0,50 de PA não vale"],
+                            references=refs, confidence=c * 0.8)]
+        sev = "abnormal" if not (a.pediatric or a.notes) else "borderline"   # alargado/pediátrico: no máximo limítrofe
+        return [Finding(code="rx.cardiomegaly", label=f"Sugere aumento da silhueta cardíaca ({a.text}, acima de {hi} em PA)",
+                        severity=sev, evidence=ev + ["a silhueta inclui coração e pericárdio e não identifica a câmara; correlacionar clinicamente"],
+                        references=refs, confidence=c * (0.8 if a.pediatric else 1.0))]
+    if a.category == "limitrofe":
+        return [Finding(code="rx.cardiothoracic_ratio_borderline",
+                        label=f"Índice cardiotorácico na faixa limítrofe ({a.band_text} em {vname}): {a.text}; não confirma nem afasta aumento da silhueta cardíaca",
+                        severity="borderline", evidence=ev + ["conferir manualmente e, se houver dúvida, correlacionar com perfil e clínica"],
+                        references=refs, confidence=round(c * 0.6, 2))]
+    return []
+
+
 def _frontal_findings(img: RXImageAnalysis, tag: str) -> list[Finding]:
     out: list[Finding] = []
     ap = img.view == RXView.AP
@@ -146,25 +156,7 @@ def _frontal_findings(img: RXImageAnalysis, tag: str) -> list[Finding]:
 
     ctr = _m(img, "cardiothoracic_ratio")
     if ctr is not None and _ict_from_model(img):   # ICT de segmentacao heuristica nao vira achado (R7)
-        v = float(ctr.value)
-        c = _origin_conf(img, "heart", 0.7, 0.45)
-        ev = [f"índice cardiotorácico = {v:.2f} (incidência {vname}{tag})",
-              "ICT de modelo com incerteza de ±0,05; a máscara do coração pode estar subestimada"]
-        if ctr_bands_mode() == "research":
-            rot, ins = img.quality.get("rotação", ""), img.quality.get("inspiração", "")
-            tech_ok = not (rot.startswith("possível") or ins.startswith("possivelmente"))
-            out.extend(_ctr_research(v, ap, vname, tag, ev, c, tech_ok))
-        elif v > 0.50:
-            if ap:
-                out.append(Finding(code="rx.cardiomegaly", label="Aumento da silhueta cardíaca (ICT > 0,50) — incidência AP magnifica o coração",
-                                   severity="borderline", evidence=ev + ["em AP o ICT é superestimado; confirmar em PA/perfil"],
-                                   references=[REF_FELSON, REF_SQUIRE], confidence=c * 0.8))
-            else:
-                out.append(Finding(code="rx.cardiomegaly", label="Sugere aumento da silhueta cardíaca (ICT > 0,50 em PA)",
-                                   severity="abnormal" if v >= 0.55 else "borderline",
-                                   evidence=ev, references=[REF_FELSON, REF_SQUIRE], confidence=c))
-        # ICT <= 0,50 de modelo NAO vira achado "normal": a medida tem incerteza (±0,05) e tende a subestimar; ela segue
-        # na ficha/laudo com a ressalva, sem afirmar coracao normal nem excluir cardiomegalia (H1).
+        out.extend(_ctr_findings(img, float(ctr.value), vname, tag))
 
     mw, mr = _m(img, "mediastinal_width"), _val(img, "mediastinal_width_ratio")
     if mr is not None:

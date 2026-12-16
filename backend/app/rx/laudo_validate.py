@@ -36,7 +36,8 @@ _ROTULOS = {n.lower() for n in NOMES.values()} | {"modelo auxiliar"}
 _ROTULO_ABST = re.compile(r"^\s*([^:.]{1,40}):\s*(.+)$", re.DOTALL)
 _LISTA_TOPICOS = re.compile(r"^[^.:;]{0,120}$")
 _GRAU = re.compile(r"\bsuger\w*|\bsugestiv\w+|\bposs[ií]ve(?:l|is)\b|\bpossivelmente\b", re.IGNORECASE)
-_CONSTANTES = (0.50, 0.5, 0.05)      # limite clássico do ICT e incerteza (±0,05) citados nos moldes
+_CONSTANTES = (0.50, 0.5, 0.05, 0.45, 0.55, 0.60, 0.6, 0.02)   # bandas do ICT (R6), incerteza ±0,05 e alargamento 0,02
+_ICT_INTERVALO = re.compile(r"ICT (\d+,\d+) \((\d+,\d+)–(\d+,\d+)\)")
 
 
 @dataclass(frozen=True)
@@ -132,6 +133,11 @@ def _problemas(af: dict, ficha: Ficha, imagem: bool) -> list[str]:
         p.append("fonte inexistente ou não verificada: " + ", ".join(ruins))
     nums = _numeros(texto)
     validos = [float(f.valor) for f in citados if isinstance(f.valor, (int, float))]
+    for f in citados:                       # limites do intervalo do ICT ("ICT 0,52 (0,47–0,57)") também têm lastro
+        for r in f.ressalvas:
+            m = _ICT_INTERVALO.match(r)
+            if m:
+                validos.extend(float(g.replace(",", ".")) for g in m.groups())
     sem_lastro = [n for n in nums if not _confere(n, [abs(v) for v in validos])]
     if sem_lastro:
         p.append("número sem fato que o sustente: " + ", ".join(str(n) for n in sem_lastro))

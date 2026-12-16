@@ -1,7 +1,7 @@
 """R6 lote B: alert/rule evaluation on the B0 cache (IU dev, validação cruzada por estudo) + weak external check.
 
     python -m bench.rx_rules_eval calib   [--write] [--spec-possible 0.85]   # B1: recalibration (scores table)
-    python -m bench.rx_rules_eval normals [--config current|new|DIR] [--ctr legacy|research]   # B3
+    python -m bench.rx_rules_eval normals [--config current|DIR] [--cv]                 # B3
     python -m bench.rx_rules_eval effusion                                   # B2: geometric effusion features + gate
     python -m bench.rx_rules_eval geom                                       # B3(2): geometric rules vs normals
     python -m bench.rx_rules_eval ctr                                        # B4: ICT ROC table, PA x AP
@@ -49,7 +49,7 @@ SHIP = ["Atelectasis", "Consolidation", "Pneumonia", "Effusion", "Cardiomegaly"]
 # IU raw-label families evaluated in B3 (target -> raw labels) and the finding codes that "cover" each target
 TARGETS = {
     "derrame": ({"rx.pleural_effusion", "rx.costophrenic_blunting"}, ("rx.model.effusion", "rx.costophrenic_blunting", "rx.pleural_effusion")),
-    "cardiomegalia": ({"rx.cardiomegaly"}, ("rx.cardiomegaly", "rx.model.cardiomegaly", "rx.model.enlarged_cardiomediastinum")),
+    "cardiomegalia": ({"rx.cardiomegaly"}, ("rx.cardiomegaly", "rx.cardiothoracic_ratio_borderline", "rx.model.cardiomegaly", "rx.model.enlarged_cardiomediastinum")),
     "consolidacao": ({"rx.consolidation"}, ("rx.model.consolidation", "rx.model.pneumonia", "rx.model.lung_opacity", "rx.model.infiltration")),
     "atelectasia": ({"rx.atelectasis"}, ("rx.model.atelectasis", "rx.model.lung_opacity", "rx.model.infiltration")),
     "pneumotorax": ({"rx.pneumothorax"}, ("rx.model.pneumothorax",)),
@@ -679,33 +679,33 @@ def cmd_ctr(a) -> dict:
     tab["espec0.90_cv"] = {"sens": se, "spec": sp}
     print(f"  corte a espec 0,90 (CV): sens={fmt(se)} espec={fmt(sp)}")
     res["cortes"] = tab
-    # B4 metas with the current (legacy) and research bands: 'limítrofe ou aumentado' and 'aumentado'
-    for mode in ("legacy", "research"):
-        with config(ctr=mode):
-            fl = [study_findings_now(p[2]) for p in pairs]
-        anyc = np.array([any(f["code"] in ("rx.cardiomegaly", "rx.cardiothoracic_ratio_borderline") for f in ff) for ff in fl])
-        aug = np.array([any(f["code"] == "rx.cardiomegaly" and f["severity"] == "abnormal" for f in ff) for ff in fl])
-        res[mode] = {"limitrofe_ou_aumentado": {"sens": wl(int((y & anyc).sum()), int(y.sum())), "spec": wl(int((~y & ~anyc).sum()), int((~y).sum()))},
-                     "aumentado": {"sens": wl(int((y & aug).sum()), int(y.sum())), "spec": wl(int((~y & ~aug).sum()), int((~y).sum()))}}
-        r = res[mode]
-        print(f"  bandas {mode}: limítrofe-ou-aumentado sens={fmt(r['limitrofe_ou_aumentado']['sens'])} espec={fmt(r['limitrofe_ou_aumentado']['spec'])}"
-              f" | aumentado(abnormal) sens={fmt(r['aumentado']['sens'])} espec={fmt(r['aumentado']['spec'])}")
-    # simulate the analyze.py patch (scapula AP heuristic off): images called AP by that heuristic go back to PA
-    sim_pairs = []
-    for yy, vv, s0 in pairs:
+    # B4 metas: 'limítrofe ou aumentado' and 'aumentado(abnormal)'. "antes" = rule shipped until R5 (PA > 0,50
+    # borderline / >= 0,55 abnormal; AP > 0,50 borderline), re-stated here ONLY as the baseline; "bandas" = production.
+    def legacy(s0):
+        out_ = []
+        for r in s0["frontals"]:
+            v_ = (r.get("meas") or {}).get("cardiothoracic_ratio")
+            if v_ is None or (r.get("structs") or {}).get("heart") not in ("model", "cxas") or v_ <= 0.50:
+                continue
+            out_.append({"code": "rx.cardiomegaly", "severity": "abnormal" if (r["view"] == "PA" and v_ >= 0.55) else "borderline"})
+        return out_
+
+    def sim(s0):     # analyze.py patch: scapula AP heuristic off -> those images back to PA
         s1 = dict(s0)
         s1["images"] = [dict(r, view="PA") if (r["view"] == "AP" and "escápulas projetadas" in (r.get("quality") or {}).get("observações", "")) else r
                         for r in s0["images"]]
-        sim_pairs.append((yy, vv, s1))
-    for mode in ("legacy", "research"):
-        with config(ctr=mode):
-            fl = [study_findings_now(p[2]) for p in sim_pairs]
+        s1["frontals"] = [r for r in s1["images"] if is_frontal(r)]
+        return s1
+    for name, fn in (("antes_R5", lambda s0: legacy(s0)), ("bandas_R6", study_findings_now),
+                     ("antes_R5_sem_heuristica_ap", lambda s0: legacy(sim(s0))),
+                     ("bandas_R6_sem_heuristica_ap", lambda s0: study_findings_now(sim(s0)))):
+        fl = [fn(p[2]) for p in pairs]
         anyc = np.array([any(f["code"] in ("rx.cardiomegaly", "rx.cardiothoracic_ratio_borderline") for f in ff) for ff in fl])
         aug = np.array([any(f["code"] == "rx.cardiomegaly" and f["severity"] == "abnormal" for f in ff) for ff in fl])
-        res[mode + "_sem_heuristica_ap"] = {"limitrofe_ou_aumentado": {"sens": wl(int((y & anyc).sum()), int(y.sum())), "spec": wl(int((~y & ~anyc).sum()), int((~y).sum()))},
-                                            "aumentado": {"sens": wl(int((y & aug).sum()), int(y.sum())), "spec": wl(int((~y & ~aug).sum()), int((~y).sum()))}}
-        r = res[mode + "_sem_heuristica_ap"]
-        print(f"  bandas {mode} SEM heurística AP (patch): limítrofe-ou-aumentado sens={fmt(r['limitrofe_ou_aumentado']['sens'])} espec={fmt(r['limitrofe_ou_aumentado']['spec'])}"
+        res[name] = {"limitrofe_ou_aumentado": {"sens": wl(int((y & anyc).sum()), int(y.sum())), "spec": wl(int((~y & ~anyc).sum()), int((~y).sum()))},
+                     "aumentado": {"sens": wl(int((y & aug).sum()), int(y.sum())), "spec": wl(int((~y & ~aug).sum()), int((~y).sum()))}}
+        r = res[name]
+        print(f"  {name}: limítrofe-ou-aumentado sens={fmt(r['limitrofe_ou_aumentado']['sens'])} espec={fmt(r['limitrofe_ou_aumentado']['spec'])}"
               f" | aumentado(abnormal) sens={fmt(r['aumentado']['sens'])} espec={fmt(r['aumentado']['spec'])}")
     # AP detection on IU (all PA by acquisition protocol per manifest): fraction of normals our untagged view calls AP
     nv = [s for s in st.values() if s["normal"]]
@@ -767,7 +767,7 @@ def main(argv=None) -> int:
     ap.add_argument("--all-pathologies", action="store_true", help="calib: also evaluate the proxy-label pathologies")
     ap.add_argument("--cv", action="store_true", help="normals: refit the calibration on 4 folds, findings on the 5th")
     ap.add_argument("--config", default="current", help="current | DIR with rx_calibration.json + rx_thresholds.json")
-    ap.add_argument("--ctr", choices=["legacy", "research"], default=None)
+    ap.add_argument("--ctr", default=None, help="obsoleto (R6: bandas aprovadas são o padrão); mantido por compatibilidade")
     ap.add_argument("--json", default=None, help="write all results (may contain IU dev ids; keep out of git)")
     a = ap.parse_args(argv)
     fns = {"calib": cmd_calib, "normals": cmd_normals, "effusion": cmd_effusion, "geom": cmd_geom, "ctr": cmd_ctr, "epmc": cmd_epmc}

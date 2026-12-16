@@ -222,7 +222,7 @@ def _ctr_cardiomegaly(s: dict) -> bool:
     for im in s.get("imagens") or []:
         for m in im.get("medidas") or []:
             if m.get("key") == "cardiothoracic_ratio" and isinstance(m.get("value"), (int, float)) \
-                    and m["value"] >= 0.5:
+                    and m["value"] > 0.55:      # R6: banda aprovada (PA > 0,55)
                 return True
     return False
 
