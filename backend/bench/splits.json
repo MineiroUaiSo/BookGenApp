@@ -3,6 +3,14 @@
   "frozen": "2026-11-24",
   "policy": "Splits are per patient/record and FROZEN. Thresholds/rules may be tuned ONLY on 'dev'. 'test' ids must never appear in bench/tuning/*.json (enforced by tests/test_no_test_leak.py). Run a test split at most once at the end of a track and report it separately.",
   "sources": {
+    "europepmc_rx": {
+      "modality": "RX",
+      "method": "patient_hash",
+      "id_regex": "PMC\\d+_[A-Za-z0-9_.-]+",
+      "dev_pct": 70,
+      "patient_key_regex": "^(PMC\\d+)",
+      "note": "Europe PMC open-access case-report figures (captions = WEAK labels). One article = one 'patient' key (PMCID): md5(PMCID) % 100 < 70 -> dev. Test part = weak external check of the RX alerts, descriptive only, never used to fit anything (lote B R6). Lote D may use dev for region rules."
+    },
     "ludb": {
       "modality": "ECG",
       "method": "id_range",
@@ -103,6 +111,26 @@
       "id_regex": "totalseg:s\\d{4}",
       "test": "all",
       "note": "C4 (plano_fable_rx_r6): 16 TCs do TotalSegmentator v2 (CC BY 4.0; espelho HF YongchengYAO/TotalSegmentator-CT-Lite, Zenodo 10047292), splits oficiais test, com pulmões completos + coração/aorta/traqueia/esterno. DRR PA+perfil sintéticos para medir o recon3d contra rótulos 3D (bench/recon3d_gt). Nunca usar para ajustar recon3d; ids namespaced totalseg:<image_id>; casos listados em data/bench/recon3d_gt/selection.json."
+    },
+    "pediatria_rx_nih": {
+      "modality": "RX",
+      "method": "dev_only",
+      "id_regex": "NIH_\\d{8}_\\d{3}",
+      "note": "NIH ChestX-ray14 paediatric subset (data/datasets/pediatria_rx_nih). DEV ONLY: the torchxrayvision PSPNet used by the app was trained on ChestX-Det (an NIH ChestX-ray14 subset) and xrv classifiers on NIH => leakage, never a test set."
+    },
+    "pediatria_rx_kermany": {
+      "modality": "RX",
+      "method": "patient_hash",
+      "id_regex": "KER_(?:train|test|val)_[A-Za-z0-9_-]+",
+      "dev_pct": 70,
+      "patient_key_regex": "^(KER_(?:train|test|val)_(?:person\\d+|(?:NORMAL2-)?IM-\\d+))",
+      "note": "Guangzhou/Kermany paediatric subset (data/datasets/pediatria_rx_kermany). Hash of the Kermany patient key; no per-image age (cohort 1-5 y)."
+    },
+    "pediatria_rx_epmc": {
+      "modality": "RX",
+      "method": "dev_only",
+      "id_regex": "PMC\\d+_[A-Za-z0-9_]+",
+      "note": "Europe PMC open-access journal figures of children (data/datasets/pediatria_rx_epmc): cropped/annotated figures, age from caption; dev/teaching only, never a test set."
     }
   },
   "lists": {
