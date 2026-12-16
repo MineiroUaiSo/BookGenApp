@@ -112,3 +112,4 @@ def test_alert_definitions():
     assert E.is_alert({"code": "rx.hemidiaphragm_elevation_left", "severity": "borderline"})
     assert E.is_alert_plan({"code": "rx.model.effusion", "severity": "borderline"})
     assert not E.is_alert_plan({"code": "rx.hemidiaphragm_elevation_left", "severity": "borderline"})
+    assert not E.is_alert_plan({"code": "rx.model.effusion", "severity": "borderline", "label": "Possível derrame pleural (≈ 30%)"})

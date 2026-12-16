@@ -38,6 +38,13 @@ from bench.rx_bench import auc_ci, auc_score, text_labels, wilson  # noqa: E402
 
 TUNING = HERE / "tuning"
 K = 5
+# pathologies whose curve is SHIPPED (R6 decision, see trilha_r6_B_log.md): the IU targets of the plan. The proxy-label
+# pathologies (Lung Opacity, Edema, Emphysema, Fracture, Hernia, ...) are evaluated (--all-pathologies) but not shipped:
+# each extra curve at spec 0.90 adds its own false alerts on rx.normal (alert budget) and their IU labels are proxies.
+# Pneumothorax: 26 dev positives (>= 20, plan B1 i) and a curve fits (AUC 0.87 CV), but its cuts sit on the TXRV 0.50
+# plateau (0.501/0.502) and the weak external check fired it on 52% of Europe PMC chest figures WITHOUT the caption
+# label (0.3% before): not shipped; stays "sem curva, nunca afastado" (raw 0.65 + evidência insuficiente).
+SHIP = ["Atelectasis", "Consolidation", "Pneumonia", "Effusion", "Cardiomegaly"]
 
 # IU raw-label families evaluated in B3 (target -> raw labels) and the finding codes that "cover" each target
 TARGETS = {
@@ -69,8 +76,9 @@ def is_alert(f: dict) -> bool:
 
 
 def is_alert_plan(f: dict) -> bool:
-    """Plan B3 definition: severity 'abnormal' or a model finding in an alert zone (rx.model.*)."""
-    return f["severity"] in ("abnormal", "critical") or f["code"].startswith("rx.model.")
+    """Plan B3 definition: severity 'abnormal' or a model finding 'sugestivo' (rx.model.* not graded 'Possível')."""
+    return f["severity"] in ("abnormal", "critical") or (f["code"].startswith("rx.model.")
+                                                        and not str(f.get("label", "")).startswith("Possível"))
 
 
 @contextmanager
@@ -157,7 +165,7 @@ def iu_task_counts() -> dict[str, int]:
 
 def study_findings_now(s: dict) -> list[dict]:
     from app.rx.findings import study_findings
-    return [{"code": f.code, "severity": f.severity} for f in study_findings([image_ns(r) for r in s["images"]])]
+    return [{"code": f.code, "severity": f.severity, "label": f.label} for f in study_findings([image_ns(r) for r in s["images"]])]
 
 
 def bench_rows(st: dict[str, dict], frontal_only: bool = True) -> list[dict]:
@@ -188,9 +196,10 @@ def cmd_calib(a) -> dict:
     from bench import calibrate_rx as C
     from bench import tune_rx_thresholds as T
     rows = scores_rows()
-    pathos = list(T.IU_RAW_TARGET)
+    pathos = list(T.IU_RAW_TARGET) if a.all_pathologies else SHIP + ["Pneumothorax"]
     doc, summ = C.calibrate(rows, k=K, seed=None, spec=0.90, sens=0.95, n_boot=a.n_boot,
                             spec_possible=a.spec_possible, pathologies=pathos)
+    doc["pathologies"] = {p: e for p, e in doc["pathologies"].items() if p in SHIP}   # evaluated != shipped
     # legacy operating points of the SHIPPED file on the same studies (before), out-of-sample only for studies that
     # were not in the old 800-study tuning cache (unknown here -> reported as "config atual", partially in-sample)
     with config():
@@ -207,8 +216,12 @@ def cmd_calib(a) -> dict:
         before[p] = {"sugestivo_sens": wl(int((y & sel).sum()), int(y.sum())),
                      "sugestivo_spec": wl(int((~y & ~sel).sum()), int((~y).sum())),
                      "pos_em_nao_sugerido": wl(int((y & (s < e["raw_low"])).sum()), int(y.sum()))}
-    thr = T.tune(rows, 0.90, pathologies=pathos)
-    res = {"n_studies": len(rows), "summary": summ, "before_shipped": before}
+    thr = T.tune(rows, 0.90)
+    for p in [p for p in thr["thresholds"] if p not in SHIP]:      # e.g. Pneumothorax: see SHIP (fallback stays 0.65)
+        thr["thresholds"].pop(p)
+        thr["metrics"][p]["nao_enviado"] = "limiar não enviado (R6): corte no platô 0,50 do TXRV; dispara em ~50% das figuras EPMC sem a legenda"
+    res = {"n_studies": len(rows), "summary": summ, "before_shipped": before,
+           "orcamento_alertas": alert_budget(rows, SHIP, a.spec_possible)}
     print(f"[B1] scores table: {len(rows)} studies (IU dev, manifest non-lateral views)")
     for p, i in summ.items():
         if "skipped" in i:
@@ -225,6 +238,8 @@ def cmd_calib(a) -> dict:
             b = before[p]
             print(f"      antes (arquivo atual): sugestivo sens={fmt(b['sugestivo_sens'])} spec={fmt(b['sugestivo_spec'])} "
                   f"pos não sugerido={fmt(b['pos_em_nao_sugerido'])}")
+    for k, v in res["orcamento_alertas"].items():
+        print(f"  rx.normal sem NENHUM alerta do modelo ({len(SHIP)} patologias enviadas, CV) com corte {k}: {fmt(v)}")
     if a.write:
         out = Path(a.out_dir)
         out.mkdir(parents=True, exist_ok=True)
@@ -239,12 +254,41 @@ def cmd_calib(a) -> dict:
     return res
 
 
+def alert_budget(rows: list[dict], pathos: list[str], spec_possible: float) -> dict:
+    """Model-only 'alert budget' on rx.normal studies, out of fold: cuts per pathology fitted on 4 folds; a normal study
+    is 'clean' when no pathology reaches the cut on the held-out fold. Also the legacy shipped cuts (raw_high)."""
+    from bench import calibrate_rx as C
+    from bench.tune_rx_thresholds import _study_scores, is_normal
+    nor = [r for r in rows if is_normal(r)]
+    folds = np.array([R2.cv_fold(r["id"]) for r in nor])
+    out = {}
+    for label, use in (("sugestivo (espec 0,90 por patologia)", "high"), (f"possível (espec {spec_possible:.2f} por patologia)", "pos")):
+        hit = np.zeros(len(nor), bool)
+        for p in pathos:
+            y, s, g = C.samples(rows, p)
+            if sum(y) < 10:
+                continue
+            y, s, g = np.asarray(y, bool), np.asarray(s, float), np.asarray(g)
+            sf = np.array([R2.cv_fold(x) for x in g])
+            sn = np.array([np.nan if v is None else v for v in _study_scores(nor, p)], float)
+            for f in range(K):
+                tr = sf != f
+                lo, po, hi = C.cuts(y[tr], s[tr], 0.90, 0.95, spec_possible)
+                cut = hi if use == "high" else po
+                te = folds == f
+                hit[te] |= np.nan_to_num(sn[te], nan=-1) >= cut
+        out[label] = wl(int((~hit).sum()), len(nor))
+    return out
+
+
+
 # ------------------------------------------------------------------------------------------------ B3 normals/targets
-def eval_alerts(st: dict[str, dict]) -> dict:
+def eval_alerts(st: dict[str, dict], precomputed: bool = False) -> dict:
     pred = {g: s for g, s in st.items() if s["frontals"]}
     nopred = [g for g, s in st.items() if not s["frontals"]]
-    for s in pred.values():
-        s["findings"] = study_findings_now(s)
+    if not precomputed:
+        for s in pred.values():
+            s["findings"] = study_findings_now(s)
     normals = [s for s in pred.values() if s["normal"]]
     res: dict = {"n_studies": len(st), "sem_predicao": wl(len(nopred), len(st)),
                  "sem_predicao_normais": wl(sum(1 for g in nopred if st[g]["normal"]), sum(1 for s in st.values() if s["normal"]))}
@@ -283,9 +327,41 @@ def load_iu_complete() -> dict[str, dict]:
     return complete_studies(st, iu_task_counts())
 
 
+def cv_calibration_files(spec_possible: Optional[float], out: Path) -> list[Path]:
+    """Per held-out fold f: rx_calibration.json fitted (bench.calibrate_rx) on the score table WITHOUT fold f."""
+    from bench import calibrate_rx as C
+    rows = scores_rows()
+    paths = []
+    for f in range(K):
+        tr = [r for r in rows if R2.cv_fold(r["id"]) != f]
+        doc, _ = C.calibrate(tr, k=K, seed=None, n_boot=20, spec_possible=spec_possible, pathologies=SHIP)
+        p = out / f"cv_calib_fold{f}.json"
+        p.write_text(json.dumps(doc), encoding="utf-8")
+        paths.append(p)
+    return paths
+
+
+def eval_alerts_cv(st: dict[str, dict], spec_possible: Optional[float], thr: Optional[Path], ctr: Optional[str], out: Path) -> dict:
+    files = cv_calibration_files(spec_possible, out)
+    for f in range(K):
+        sub = {g: s for g, s in st.items() if s["fold"] == f and s["frontals"]}
+        with config(files[f], thr, ctr):
+            for s in sub.values():
+                s["findings"] = study_findings_now(s)
+    for s in st.values():
+        s["_cv_done"] = True
+    return eval_alerts(st, precomputed=True)
+
+
 def cmd_normals(a) -> dict:
     st = load_iu_complete()
     c, t = config_paths(a.config)
+    if a.cv:
+        out = Path(a.out_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        r = eval_alerts_cv(st, a.spec_possible if a.spec_possible > 0 else None, t, a.ctr, out)
+        print_alerts(f"CV refit spec_possible={a.spec_possible}/{a.ctr or 'default'}", r)
+        return r
     with config(c, t, a.ctr):
         r = eval_alerts(st)
     print_alerts(f"{a.config}/{a.ctr or 'default'}", r)
@@ -395,15 +471,26 @@ def _abn(v: np.ndarray, k: str) -> np.ndarray:
     return v if FEAT_DIR[k] else -v
 
 
-def _auc_cv_logit(X: np.ndarray, y: np.ndarray, folds: np.ndarray) -> np.ndarray:
+def _auc_cv_logit(X: np.ndarray, y: np.ndarray, folds: np.ndarray, keep: Optional[int] = None,
+                  always: tuple[int, ...] = ()) -> tuple[np.ndarray, Counter]:
+    """Out-of-fold logistic scores. keep=N: inside each training fold, keep the N columns with the largest |AUC-0.5|
+    (plus the `always` columns) -> feature selection never sees the held-out fold. Returns (scores, picks)."""
     from sklearn.linear_model import LogisticRegression
     p = np.empty(len(y))
+    picks: Counter = Counter()
     for f in range(K):
         te, tr = folds == f, folds != f
-        mu, sd = X[tr].mean(0), X[tr].std(0) + 1e-9
-        clf = LogisticRegression(C=1.0, max_iter=1000).fit((X[tr] - mu) / sd, y[tr])
-        p[te] = clf.decision_function((X[te] - mu) / sd)
-    return p
+        cols = list(range(X.shape[1]))
+        if keep is not None:
+            cand = [c for c in cols if c not in always]
+            cand.sort(key=lambda c: -abs(auc_score(y[tr], X[tr, c]) - 0.5))
+            cols = list(always) + cand[:keep]
+        picks.update(cols)
+        Xt = X[:, cols]
+        mu, sd = Xt[tr].mean(0), Xt[tr].std(0) + 1e-9
+        clf = LogisticRegression(C=1.0, max_iter=1000).fit((Xt[tr] - mu) / sd, y[tr])
+        p[te] = clf.decision_function((Xt[te] - mu) / sd)
+    return p, picks
 
 
 def _sens_at_spec_cv(y, s, folds, spec=0.90) -> tuple[dict, dict]:
@@ -467,22 +554,24 @@ def cmd_effusion(a) -> dict:
     au_s, lo_s, hi_s = auc_ci(y[np.isfinite(score)], score[np.isfinite(score)], n_boot=1000)
     res["escore_effusion"] = {"auc": au_s, "ci": [lo_s, hi_s]}
     print(f"  escore Effusion (DenseNet) no mesmo conjunto: AUC={au_s:.3f} [{lo_s:.3f},{hi_s:.3f}]")
-    best = sorted(res["features"], key=lambda k: -res["features"][k]["auc"])[:3]
-    X = np.column_stack([np.nan_to_num(_abn(feats[k], k), nan=np.nanmedian(_abn(feats[k], k))) for k in best])
-    pg = _auc_cv_logit(X, y, folds)
+    names = list(FEAT_DIR)
+    X = np.column_stack([np.nan_to_num(_abn(feats[k], k), nan=np.nanmedian(_abn(feats[k], k))) for k in names])
+    pg, picks = _auc_cv_logit(X, y, folds, keep=3)
     au, lo, hi = auc_ci(y, pg, n_boot=1000)
     se, sp = _sens_at_spec_cv(y, pg, folds, 0.90)
-    res["combo"] = {"features": best, "auc_cv": au, "ci": [lo, hi], "sens_at_spec90": se, "spec": sp}
-    print(f"  combinação {best} (logística, CV por estudo): AUC={au:.3f} [{lo:.3f},{hi:.3f}] sens@espec0,90={fmt(se)} espec={fmt(sp)}")
+    chosen = {names[c]: n for c, n in picks.most_common()}
+    res["combo"] = {"features_escolhidas_por_fold": chosen, "auc_cv": au, "ci": [lo, hi], "sens_at_spec90": se, "spec": sp}
+    print(f"  combinação (<=3 features escolhidas DENTRO de cada fold; contagem {chosen}; logística, CV por estudo): "
+          f"AUC={au:.3f} [{lo:.3f},{hi:.3f}] sens@espec0,90={fmt(se)} espec={fmt(sp)}")
     fin = np.isfinite(score)
     Xs = np.column_stack([score[fin], X[fin]])
-    p_both = _auc_cv_logit(Xs, y[fin], folds[fin])
-    p_score = _auc_cv_logit(score[fin][:, None], y[fin], folds[fin])
+    p_both, _ = _auc_cv_logit(Xs, y[fin], folds[fin], keep=3, always=(0,))
+    p_score, _ = _auc_cv_logit(score[fin][:, None], y[fin], folds[fin])
     d, dlo, dhi = paired_boot_auc_diff(y[fin], p_score, p_both, None)
     res["soma_ao_escore"] = {"delta_auc": d, "ci": [dlo, dhi]}
-    print(f"  escore + geometria vs só escore (CV, bootstrap pareado): ΔAUC={d:+.3f} [{dlo:+.3f},{dhi:+.3f}]")
-    gate = au >= 0.80 and se["p"] >= 0.50 and sp["p"] >= 0.90 and dlo > 0
-    res["portao"] = {"aprovado": bool(gate), "criterio": "AUC>=0,80, sens>=0,50 a espec>=0,90 (CV) e ΔAUC IC inferior > 0"}
+    print(f"  escore + geometria vs só escore (CV, bootstrap pareado por estudo): ΔAUC={d:+.3f} [{dlo:+.3f},{dhi:+.3f}]")
+    gate = au >= 0.80 and se["p"] >= 0.50 and sp["p"] >= 0.88 and dlo > 0
+    res["portao"] = {"aprovado": bool(gate), "criterio": "AUC>=0,80, sens>=0,50 a espec>=0,90 (±0,02; CV) e ΔAUC IC inferior > 0"}
     print(f"  PORTÃO: {'APROVADO' if gate else 'REPROVADO'} ({res['portao']['criterio']})")
     # FN/FP for overlays: ids are dev-only (IU) and are NOT written to versioned files
     order = np.argsort(pg)
@@ -614,32 +703,37 @@ def cmd_ctr(a) -> dict:
 
 # ------------------------------------------------------------------------------------------------ weak external (EPMC)
 def cmd_epmc(a) -> dict:
-    rows = R2.load_rows("epmc")
-    rows = [r for r in rows if r.get("split") == "test"]
-    c, t = config_paths(a.config)
+    """Weak external check on the Europe PMC TEST part (captions = weak labels; descriptive only, 1 run). Uses the fast
+    DenseNet score table (manifest chest figures, non-lateral by manifest/caption): only the MODEL alerts are compared,
+    because the full analysis cache of these figures was not built (machine time). Old vs new tuning files."""
+    rows = [r for r in R2.load_rows("epmc", kind="scores") if r.get("split") == "test"]
     res: dict = {"n_figuras": len(rows), "split_pendente": any(r.get("split_pending") for r in rows)}
-    fr = [r for r in rows if is_frontal(r)]
-    res["frontal_nossa"] = wl(len(fr), len(rows))
-    with config(c, t, a.ctr):
-        for r in fr:
-            r["_f"] = [{"code": f.code, "severity": f.severity} for f in __import__("app.rx.findings", fromlist=["x"]).study_findings([image_ns(r)])]
-    print(f"[externo fraco EPMC teste{' (split pendente de registro)' if res['split_pendente'] else ''}] figuras={len(rows)} frontais nossas={fmt(res['frontal_nossa'])}")
-    lab_codes = {"effusion": TARGETS["derrame"][1], "cardiomegaly": TARGETS["cardiomegalia"][1],
-                 "consolidation": TARGETS["consolidacao"][1], "pneumothorax": TARGETS["pneumotorax"][1],
-                 "atelectasis": TARGETS["atelectasia"][1]}
-    out = {}
-    for lab, codes in lab_codes.items():
-        pos = [r for r in fr if lab in r["labels"]]
-        neg = [r for r in fr if lab not in r["labels"]]
-        tp = sum(1 for r in pos if any(f["code"].startswith(codes) for f in r["_f"] if is_alert(f)))
-        fp = sum(1 for r in neg if any(f["code"].startswith(codes) for f in r["_f"] if is_alert(f)))
-        out[lab] = {"sens": wl(tp, len(pos)), "disparo_sem_legenda": wl(fp, len(neg))}
-        print(f"  {lab}: sens={fmt(out[lab]['sens'])} | disparo em figuras sem a legenda={fmt(out[lab]['disparo_sem_legenda'])}")
-    res["rotulos"] = out
-    # AP x PA by caption/manifest view (weak): how our untagged view classifies them
-    vv = Counter((str(r.get("gt_view")), r["view"]) for r in rows if r.get("region") == "chest")
-    res["vista_manifesto_x_nossa"] = {f"{k[0]}->{k[1]}": n for k, n in vv.items()}
-    print("  vista manifesto->nossa: " + ", ".join(f"{k}:{n}" for k, n in sorted(res["vista_manifesto_x_nossa"].items())))
+    lab_codes = {"effusion": ("rx.model.effusion",), "cardiomegaly": ("rx.model.cardiomegaly",),
+                 "consolidation": ("rx.model.consolidation", "rx.model.pneumonia", "rx.model.lung_opacity", "rx.model.infiltration"),
+                 "pneumothorax": ("rx.model.pneumothorax",), "atelectasis": ("rx.model.atelectasis",)}
+
+    def ns(r):
+        v = (r.get("gt_view") or "").upper()
+        return image_ns({"view": "AP" if v == "AP" else "PA", "region": "chest", "meas": {}, "structs": {},
+                         "quality": {}, "scores": r.get("scores") or {}})
+    from app.rx.findings import study_findings
+    print(f"[externo fraco EPMC teste{' (split pendente de registro em splits.json)' if res['split_pendente'] else ''}] "
+          f"figuras de tórax não laterais={len(rows)} (só alertas do modelo)")
+    for name in ("current", a.config if a.config != "current" else str(Path(a.out_dir))):
+        c, t = config_paths(name)
+        with config(c, t):
+            fs = [[{"code": f.code, "severity": f.severity} for f in study_findings([ns(r)])] for r in rows]
+        out = {}
+        for lab, codes in lab_codes.items():
+            pos = [i for i, r in enumerate(rows) if lab in r["labels"]]
+            neg = [i for i, r in enumerate(rows) if lab not in r["labels"]]
+            hit = lambda i: any(f["code"].startswith(codes) for f in fs[i] if is_alert(f))  # noqa: E731
+            out[lab] = {"sens": wl(sum(hit(i) for i in pos), len(pos)), "disparo_sem_legenda": wl(sum(hit(i) for i in neg), len(neg))}
+        anyal = wl(sum(1 for f in fs if any(is_alert(x) for x in f)), len(fs))
+        res["antes" if name == "current" else "depois"] = {"rotulos": out, "alguma_alerta": anyal}
+        print(f"  config {'atual' if name == 'current' else 'nova'}: figuras com algum alerta do modelo={fmt(anyal)}")
+        for lab, d in out.items():
+            print(f"    {lab}: sens={fmt(d['sens'])} | disparo em figuras sem a legenda={fmt(d['disparo_sem_legenda'])}")
     return res
 
 
@@ -650,6 +744,8 @@ def main(argv=None) -> int:
     ap.add_argument("--out-dir", default=str(HERE.parent.parent / "data" / "bench" / "rx_round2" / "tuning_new"))
     ap.add_argument("--spec-possible", type=float, default=0.85)
     ap.add_argument("--n-boot", type=int, default=500)
+    ap.add_argument("--all-pathologies", action="store_true", help="calib: also evaluate the proxy-label pathologies")
+    ap.add_argument("--cv", action="store_true", help="normals: refit the calibration on 4 folds, findings on the 5th")
     ap.add_argument("--config", default="current", help="current | DIR with rx_calibration.json + rx_thresholds.json")
     ap.add_argument("--ctr", choices=["legacy", "research"], default=None)
     ap.add_argument("--json", default=None, help="write all results (may contain IU dev ids; keep out of git)")

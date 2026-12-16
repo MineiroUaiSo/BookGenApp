@@ -23,7 +23,7 @@ ALERT_ZONES = (ZONE_POSSIBLE, ZONE_SUGGESTIVE)
 _PATH = Path(os.environ.get("MEDLENS_RX_CALIBRATION",
                             Path(__file__).resolve().parents[2] / "bench" / "tuning" / "rx_calibration.json"))
 _CALIB: Optional[dict] = None
-# Pathologies whose dev evidence is too thin to ever assert a result (3 IU positives): never 'não sugerido'.
+# Pathologies whose dev evidence is too thin to ever assert a result (R2: 3 IU positives; R6: 26, sugestivo sens CI 0,35-0,71): never confirmed nor "afastado".
 INSUFFICIENT_EVIDENCE = {"Pneumothorax"}
 
 

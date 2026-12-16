@@ -76,9 +76,12 @@ def test_zones(calib, score, z):
 
 def test_shipped_calibration_file_is_valid_and_monotone():
     data = json.loads(C.DEFAULT_OUT.read_text(encoding="utf-8"))
-    assert "Pneumothorax" not in data["pathologies"]
+    # R6: pneumothorax got a curve with >= 20 dev positives, but stays 'evidência insuficiente' (never confirmed/afastado)
+    assert "Pneumothorax" not in data["pathologies"] or data["pathologies"]["Pneumothorax"]["pos"] >= 20
+    assert "Pneumothorax" in CAL.INSUFFICIENT_EVIDENCE
     for e in data["pathologies"].values():
         assert all(b >= a for a, b in zip(e["y"], e["y"][1:])) and e["raw_low"] <= e["raw_high"]
+        assert e.get("raw_possible", e["raw_low"]) >= e["raw_low"] and e.get("raw_possible", e["raw_high"]) <= e["raw_high"]
 
 
 def _img(scores):
