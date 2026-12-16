@@ -7,8 +7,12 @@ import numpy as np
 from scipy import ndimage as ndi
 from skimage.measure import label
 
+from ..dicom.burned_text import BurnedTextResult, burned_in_tag, scrub as scrub_burned_text, scrub_enabled
 from ..schemas import BodyRegion, RXImageAnalysis, RXMeasurement, RXView, Structure
-from . import measure, seg_heuristic as H, seg_model, view as V
+from . import measure, seg_cxas, seg_heuristic as H, seg_model, view as V
+from .calibration import calibrate_scores
+from .scope import check_scope
+from .seg_lateral import marcar_estimativas
 from ._common import autocrop, build_structure, encode_png_b64, normalize_polarity, polarity_margin, to_work
 
 # heuristic masks are unreliable on real films (Dice 0.07-0.24): cap confidence low
@@ -17,6 +21,10 @@ HEUR_CONF = {"right_lung": .25, "left_lung": .25, "lung_field": .25, "heart": .2
              "right_diaphragm": .2, "left_diaphragm": .2, "diaphragm": .2, "sternum": .1, "bowel_gas": .2,
              "pelvis_bones": .15, "bones": .15}
 MODEL_CONF = 0.75
+CXAS_CONF = 0.7   # CXAS (opt-in, MEDLENS_RX_CXAS=1): research model, see docs/benchmarks/trilha_r2_cxas_log.md
+# heuristic heart mask is a crude inter-lung gap box: on normal films it gave CTR 0.64-0.87 (model: 0.46-0.52).
+# Outside this window the heuristic CTR is not shown as a measurement (downgraded to "não confiável").
+HEUR_CTR_RANGE = (0.30, 0.70)   # upper bound just above the largest truthful phantom CTR (0.64); real heuristic films gave up to 0.87
 HEUR_WARN = ("segmentação por heurística clássica: BAIXA CONFIABILIDADE (benchmark: Dice ~0,1-0,25 em RX de tórax "
              "reais; medidas como ICT/desvio traqueal não são confiáveis) — não usar para decisão; confirmar visualmente.")
 
@@ -35,12 +43,12 @@ def _as_u8(img) -> np.ndarray:
     return a
 
 
-def _model_prefers_inverted(img: np.ndarray) -> bool:
+def _model_prefers_inverted(img: np.ndarray, use_model: Optional[bool] = None) -> bool:
     """True if the chest model finds a more plausible thorax in the inverted image (lungs + heart area)."""
     def score(a):
         c, _ = autocrop(a)
         w, _ = to_work(c)
-        pr = seg_model.psp_probs(w)
+        pr = seg_model.psp_probs(w, use_model)
         if pr is None:
             return None
         f = V.model_features(pr)
@@ -72,6 +80,18 @@ def _heart_side_check(masks) -> Optional[str]:
     return None
 
 
+def _distrust_heuristic_ctr(measurements, ex, quality):
+    """Heuristic mode: drop an implausible CTR (and the heart width it came from) instead of presenting it as a measure."""
+    ctr = ex.get("ctr")
+    if ctr is None or HEUR_CTR_RANGE[0] <= ctr <= HEUR_CTR_RANGE[1]:
+        return measurements
+    ex.pop("ctr", None)
+    quality["ICT"] = (f"não confiável: ICT heurístico {ctr:.2f} fora do intervalo plausível "
+                      f"({HEUR_CTR_RANGE[0]:.2f}-{HEUR_CTR_RANGE[1]:.2f}); silhueta cardíaca heurística não é confiável — "
+                      "use o modelo de segmentação ou meça manualmente")
+    return [m for m in measurements if m.key not in ("cardiothoracic_ratio", "heart_width")]
+
+
 def _spacing(ds: Any, H_: int, W_: int) -> Optional[tuple[float, float]]:
     if ds is None:
         return None
@@ -96,11 +116,27 @@ def _structures(masks, full_shape, scale, spacing, origin, order=None) -> list[S
         m = masks.get(k)
         if m is None or k.startswith("_"):
             continue
-        conf = MODEL_CONF if origin == "model" else HEUR_CONF.get(k, 0.3)
+        conf = MODEL_CONF if origin == "model" else CXAS_CONF if origin == "cxas" else HEUR_CONF.get(k, 0.3)
         st = build_structure(k, m, full_shape, scale, spacing, conf, origin)
         if st is not None:
             out.append(st)
     return out
+
+
+# structures each pipeline can actually segment (anything else is "não suportado", never scored/reported as Dice 0).
+# PSPNet ChestX-Det has no sternum/ribs class; lateral heuristics have no aorta/clavicle/scapula.
+_FRONTAL_HEUR = {"right_lung", "left_lung", "lungs", "heart", "mediastinum", "spine", "trachea", "aorta", "ribs"}
+_LATERAL = {"lung_field", "lungs", "heart", "diaphragm", "spine", "sternum", "trachea"}
+
+
+def supported_structures(mode: str, view_class: str = "frontal") -> set[str]:
+    """mode: 'model' | 'heur'; view_class: 'frontal' | 'lateral'. Keys the pipeline is able to produce."""
+    if view_class == "lateral":
+        return set(_LATERAL) | (set(seg_cxas.CXAS_KEYS) if seg_cxas.enabled() else set())
+    extra = set(seg_cxas.CXAS_KEYS) if seg_cxas.enabled() else set()
+    if mode == "model":
+        return set(seg_model.PSP_KEYS.values()) | {"lungs"} | extra
+    return set(_FRONTAL_HEUR) | extra
 
 
 _ORDER = ["right_lung", "left_lung", "lung_field", "right_hilum", "left_hilum", "heart", "aorta", "mediastinum",
@@ -108,14 +144,19 @@ _ORDER = ["right_lung", "left_lung", "lung_field", "right_hilum", "left_hilum", 
           "diaphragm", "right_diaphragm", "left_diaphragm", "bowel_gas", "pelvis_bones", "bones"]
 
 
-def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, use_model: Optional[bool] = None) -> RXImageAnalysis:
+def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, use_model: Optional[bool] = None,
+                  region_override: Optional[BodyRegion] = None) -> RXImageAnalysis:
     img = _as_u8(img_uint8)
+    # PHI em pixels: mascara texto queimado ANTES de qualquer heurística/segmentação e do PNG enviado à IA externa
+    burned = BurnedTextResult(tag=burned_in_tag(ds))
+    if scrub_enabled():
+        img, burned = scrub_burned_text(img, ds)
     allow_model = seg_model.models_enabled() if use_model is None else use_model
     inverted = False
     if not _tag_polarity(ds):
         m = polarity_margin(img)
         if m > 0.05 and allow_model:
-            inverted = _model_prefers_inverted(img)       # arbitrate with the chest model (rare, +1 PSP pass)
+            inverted = _model_prefers_inverted(img, True)       # arbitrate with the chest model (rare, +1 PSP pass)
         elif m > 0.12:
             inverted = True
         if inverted:
@@ -126,7 +167,7 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
     imgc, (cy0, cx0) = autocrop(img)
     work, scale = to_work(imgc)
     s = H.smooth(work)
-    info = V.detect_view_region(s, ds, work=work, use_model=allow_model)
+    info = V.detect_view_region(s, ds, work=work, use_model=allow_model, forced_region=region_override)
     if info.get("rot"):
         # the image was found lying on its side / upside down: work on (and return) the upright image
         img = np.ascontiguousarray(np.rot90(img, info["rot"]))
@@ -169,11 +210,16 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
     full = (Hh, Ww)
     seg_desc = "sem segmentação"
 
-    if kind == "chest_frontal":
+    uncertain = bool(info.get("region_uncertain"))
+    if uncertain:
+        # ambiguous region (tag disagrees with image): abstain from segmentation/measurements/findings
+        seg_desc = "análise suspensa: região incerta — confirme a região do exame"
+        quality["região"] = "INCERTA — tag DICOM e imagem divergem; confirme a região para analisar"
+    elif kind == "chest_frontal":
         masks = None
         origin = "heuristic"
         if allow_model:
-            masks = seg_model.segment_chest_model(work, info.get("prob"))
+            masks = seg_model.segment_chest_model(work, info.get("prob"), True)
             if masks is not None:
                 origin = "model"
         if masks is None:
@@ -195,7 +241,9 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
             masks = canvas_masks(masks)
             s_full = to_canvas(s)
             structures = _structures(masks, full, scale, spacing, origin, _ORDER)
-            measurements, ex = measure.measure_frontal(masks, conv, view.value)
+            measurements, ex = measure.measure_frontal(masks, conv, view.value, origin=origin)
+            if origin == "heuristic":
+                measurements = _distrust_heuristic_ctr(measurements, ex, quality)
             quality.update(measure.quality_frontal(s_full, masks, ex))
             side = _heart_side_check(masks)
             if side:
@@ -205,15 +253,16 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
                 if not allow_model:
                     quality["confiabilidade"] += " Modelo de segmentação indisponível/desligado."
         if allow_model:
-            scores = seg_model.pathology_scores(work)
+            scores = seg_model.pathology_scores(work, True)
     elif kind == "chest_lateral":
         hint = seg_model.lung_field_from_probs(info["prob"], s.shape) if info.get("prob") is not None else None
         masks = H.segment_chest_lateral(s, V.posterior_side_from_tags(ds), hint)
         if masks is not None:
             masks = canvas_masks(masks)
-            seg_desc = ("campo pulmonar PSPNet + priors anatômicos (perfil) — baixa confiança" if hint is not None
-                        else "heurística clássica (perfil) — baixa confiança")
+            seg_desc = ("campo pulmonar/diafragma por sinal de imagem (PSPNet como guia) + priors anatômicos (perfil) — baixa confiança" if hint is not None
+                        else "campo pulmonar/diafragma por sinal de imagem + priors anatômicos (perfil) — baixa confiança")
             structures = _structures(masks, full, scale, spacing, "heuristic", _ORDER)
+            marcar_estimativas(structures, masks.get("_estimativa", ()))
             quality["confiabilidade"] = HEUR_WARN
             post = "direita" if int(masks["_posterior"][0]) == 1 else "esquerda"
             quality["orientação"] = f"coluna à {post} da imagem (estimada)"
@@ -240,13 +289,31 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
             if region == BodyRegion.PELVIS:
                 st.label = "ossos da pelve (limiar)"
 
+    if kind in ("chest_frontal", "chest_lateral") and structures and seg_cxas.enabled():
+        cx = seg_cxas.segment(img, "lateral" if kind == "chest_lateral" else "frontal")
+        add = seg_cxas.fill_masks(cx, {s.key for s in structures}) if cx else {}
+        added = _structures(add, full, (1.0, 1.0), spacing, "cxas") if add else []
+        if added:
+            structures = structures + added
+            notes.append("estruturas adicionais por CXAS (modelo de pesquisa, MIT, não certificado): "
+                         + ", ".join(s.key for s in added))
+
     quality["incidência"] = (f"{view.value} ({'tag DICOM' if V.view_from_tags(ds) else 'estimada'})"
                              if view != RXView.OTHER else "indeterminada")
     quality["segmentação"] = seg_desc
+    quality["texto queimado"] = burned.summary()
     if notes:
         quality["observações"] = "; ".join(notes)
 
+    probs, zones = calibrate_scores(scores)
+    oos, oos_reason = check_scope(img, region, kind)
+    if oos:
+        quality["escopo"] = "FORA DE ESCOPO — " + str(oos_reason)
     return RXImageAnalysis(
         instance_id=instance_id, view=view, region=region, image_png_b64=encode_png_b64(img),
         width=Ww, height=Hh, pixel_spacing_mm=list(spacing) if spacing else None,
-        structures=structures, measurements=measurements, model_scores=scores, quality=quality)
+        structures=structures, measurements=measurements, model_scores=scores,
+        model_probs=probs, model_zones=zones, quality=quality,
+        burned_text=burned.summary(), external_ai_blocked=burned.block_external,
+        region_uncertain=uncertain, region_conflict=bool(info.get("region_conflict")),
+        tag_region=info.get("tag_region"), out_of_scope=oos, scope_reason=oos_reason)

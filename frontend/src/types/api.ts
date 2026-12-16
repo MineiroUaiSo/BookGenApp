@@ -33,6 +33,13 @@ export interface AIReport {
   disagreements_with_measurements: string[];
   limitations: string[];
   disclaimer: string;
+  laudo?: Record<string, unknown> | null;
+  laudo_markdown?: string;
+  laudo_curto?: string;
+  /** ECG: descrição completa em parágrafo único; origem "ia" (redigida e verificada) ou "deterministico". */
+  descricao_completa?: string;
+  descricao_origem?: "ia" | "deterministico" | "";
+  descricao_validacao?: number;
 }
 
 export interface SeriesInfo {
@@ -172,7 +179,7 @@ export interface Structure {
   bbox?: number[] | null;
   area_mm2?: number | null;
   confidence: number;
-  origin: "model" | "heuristic" | "llm";
+  origin: "model" | "heuristic" | "llm" | "cxas";
 }
 
 export interface RXMeasurement {
@@ -196,6 +203,23 @@ export interface RXImageAnalysis {
   measurements: RXMeasurement[];
   model_scores: Record<string, number>;
   quality: Record<string, string>;
+  region_uncertain?: boolean;
+  region_conflict?: boolean;
+  tag_region?: BodyRegion | null;
+  out_of_scope?: boolean;
+  scope_reason?: string | null;
+}
+
+export type NivelLaudo = "MEDIDO" | "REGRA" | "SUGERIDO_MODELO" | "NAO_AVALIADO" | "QUALIDADE";
+export interface FraseLaudo { secao: string; texto: string; fatos: string[]; fontes: string[]; nivel: NivelLaudo }
+export interface SecaoLaudo { id: string; titulo: string; frases: FraseLaudo[] }
+export type DescricaoOrigem = "ia" | "deterministico";
+export interface LaudoRX {
+  versao: string; status: string; secoes: SecaoLaudo[];
+  /** Parágrafo único (aditivo): vazio/ausente = sem descrição. */
+  descricao_completa?: string;
+  descricao_origem?: DescricaoOrigem;
+  descricao_validacao?: { frases?: number; removidas?: number };
 }
 
 export interface RXAnalysis {
@@ -205,6 +229,8 @@ export interface RXAnalysis {
   ai?: AIReport | null;
   recon3d_available: boolean;
   warnings: string[];
+  laudo_rx?: LaudoRX | null;
+  laudo_rx_markdown?: string;
 }
 
 // ---------------- 3D

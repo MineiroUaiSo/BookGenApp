@@ -41,6 +41,10 @@ class Finding(BaseModel):
     references: list[Reference] = []
     confidence: float = Field(0.5, ge=0, le=1)
     origin: Literal["rules", "model", "llm"] = "rules"
+    # added: pós-validação do texto da IA (app/llm/validate.py)
+    confidence_source: Optional[Literal["rules", "n/a"]] = None   # origem do número exibido
+    confidence_display: Optional[str] = None                      # ex.: "não aplicável" (confiança autodeclarada pela IA não é exibida)
+    validation_flags: list[str] = []                              # ex.: "não corroborado", "valor divergente"
 
 
 class Differential(BaseModel):
@@ -50,11 +54,17 @@ class Differential(BaseModel):
     against: list[str] = []
     references: list[Reference] = []
     confidence: float = Field(0.5, ge=0, le=1)
+    confidence_source: Optional[Literal["rules", "n/a"]] = None
+    confidence_display: Optional[str] = None
+    validation_flags: list[str] = []
 
 
 class AIReport(BaseModel):
     available: bool = True
     model: Optional[str] = None
+    provider: Optional[str] = None           # added: provedor que respondeu ("anthropic" | "openrouter")
+    external_ai_blocked: bool = False        # added: imagem com texto queimado não enviada à IA externa
+    validation: dict[str, int] = {}          # added: contagens do validador pós-LLM
     description: str = ""                    # minuciosa, estrutura a estrutura / onda a onda
     findings: list[Finding] = []
     differentials: list[Differential] = []
@@ -63,6 +73,12 @@ class AIReport(BaseModel):
     disclaimer: str = (
         "Rascunho gerado por IA para apoio à decisão. Não substitui laudo médico."
     )
+    laudo: Optional[dict] = None             # laudo estruturado de ECG (app/llm/laudo.py), campo novo
+    laudo_markdown: str = ""                 # laudo completo em markdown copiável
+    laudo_curto: str = ""                    # versão de 1 parágrafo para prontuário
+    descricao_completa: str = ""             # ECG: descrição completa em parágrafo único (app/llm/descricao_ecg.py)
+    descricao_origem: str = ""               # "ia" (redigido por IA e verificado) | "deterministico" | "" (descartada)
+    descricao_validacao: int = 0             # frases removidas pela barreira de verificação
 
 
 # ---------------------------------------------------------------- study / ingest
@@ -167,6 +183,7 @@ class GlobalMeasurements(BaseModel):
     cornell_mv: Optional[float] = None
     precordial_transition: Optional[str] = None
     rhythm: Optional[str] = None             # e.g. "sinusal regular"
+    indices: dict[str, dict] = {}            # voltage/hypertrophy indices: {v, unidade, limiar, preenche, componentes}
 
 
 class ConductionPhase(BaseModel):
@@ -225,7 +242,7 @@ class Structure(BaseModel):
     bbox: Optional[list[float]] = None       # [x0,y0,x1,y1]
     area_mm2: Optional[float] = None
     confidence: float = 0.5
-    origin: Literal["model", "heuristic", "llm"] = "model"
+    origin: Literal["model", "heuristic", "llm", "cxas"] = "model"
 
 
 class RXMeasurement(BaseModel):
@@ -235,6 +252,7 @@ class RXMeasurement(BaseModel):
     unit: Optional[str] = None
     normal_range: Optional[str] = None
     drawing: list[list[float]] = []          # line segments to overlay [[x0,y0,x1,y1],...]
+    limitations: list[str] = []              # incerteza/limitações declaradas da medida
 
 
 class RXImageAnalysis(BaseModel):
@@ -247,8 +265,17 @@ class RXImageAnalysis(BaseModel):
     pixel_spacing_mm: Optional[list[float]] = None
     structures: list[Structure] = []
     measurements: list[RXMeasurement] = []
-    model_scores: dict[str, float] = {}      # auxiliary pathology probabilities
+    model_scores: dict[str, float] = {}      # auxiliary pathology scores (raw TorchXRayVision output, uncalibrated)
+    model_probs: dict[str, float] = {}       # isotonic-calibrated probability (only pathologies with a calibration curve)
+    model_zones: dict[str, str] = {}         # nao_sugerido | indeterminado | sugestivo (same pathologies as model_probs)
     quality: dict[str, str] = {}             # rotação, inspiração, penetração
+    burned_text: Optional[str] = None        # added: resultado do detector de texto queimado (PHI em pixels)
+    external_ai_blocked: bool = False        # added: imagem NÃO deve ir a provedor externo de IA
+    region_uncertain: bool = False           # tag DICOM and image disagree and the model cannot settle it: abstain
+    region_conflict: bool = False            # region was corrected from the DICOM tag by the image evidence
+    tag_region: Optional[BodyRegion] = None  # region stated by the DICOM tags (before any correction)
+    out_of_scope: bool = False               # not an adult chest radiograph (or not a radiograph at all)
+    scope_reason: Optional[str] = None       # pt-BR reason shown to the user when out_of_scope
 
 
 class RXAnalysis(BaseModel):
@@ -258,6 +285,8 @@ class RXAnalysis(BaseModel):
     ai: Optional[AIReport] = None
     recon3d_available: bool = False          # true when PA/AP + LATERAL present
     warnings: list[str] = []
+    laudo_rx: Optional[dict] = None          # rx_laudo/v1 determinístico (app/rx/laudo.py); rascunho para revisão médica
+    laudo_rx_markdown: str = ""              # o mesmo laudo em markdown copiável
 
 
 # ---------------------------------------------------------------- 3D

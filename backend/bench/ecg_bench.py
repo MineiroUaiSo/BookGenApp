@@ -32,7 +32,9 @@ BACKEND = Path(__file__).resolve().parents[1]
 if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
-from bench.report import fmt, pct, table, wilson, write_markdown  # noqa: E402
+from bench import ptbxl_large, splits  # noqa: E402
+from bench.report import (bootstrap_binary_ci, bootstrap_prop_ci, fmt, fmt_ci, pct, table, wilson,  # noqa: E402
+                          write_markdown)
 
 REPO = BACKEND.parent
 DATA_ROOT = Path(os.environ.get("MEDLENS_DATASETS", REPO / "data" / "datasets"))
@@ -288,8 +290,12 @@ PRED = {
     "STTC": lambda c: any(x.startswith(("ecg.st_depression_", "ecg.t_inversion_", "ecg.st_elevation_")) for x in c),
     "STE": lambda c: any(x.startswith("ecg.st_elevation_") for x in c),
     "STD": lambda c: any(x.startswith("ecg.st_depression_") for x in c),
+    # R2 STD split: descriptive = st_depression_* OR secondary repolarisation (LVH strain); ischemic = st_depression_* only
+    "STD_desc": lambda c: any(x.startswith("ecg.st_depression_") for x in c) or "ecg.secondary_repolarization_lvh" in c,
+    "STD_isch": lambda c: any(x.startswith("ecg.st_depression_") for x in c),
     "LOWV": lambda c: bool(c & {"ecg.low_voltage", "ecg.low_voltage_precordial"}),
     "NORM": lambda c: "ecg.within_normal_limits" in c,
+    "PACE": lambda c: "ecg.paced_rhythm" in c,
 }
 _MI = {"IMI", "ASMI", "ILMI", "AMI", "ALMI", "INJAS", "LMI", "INJAL", "IPLMI", "IPMI", "INJIN", "INJLA", "PMI",
        "INJIL", "MI"}
@@ -305,10 +311,13 @@ GOLD_SCP = {
     "MI_anterior": {"ASMI", "AMI", "ALMI", "INJAS", "INJAL"}, "MI_lateral": {"LMI", "ALMI", "ILMI", "IPLMI", "INJLA"},
     "STTC": {"NDT", "NST_", "ISC_", "ISCAL", "ISCIN", "ISCIL", "ISCAS", "ISCLA", "ISCAN", "STD_", "STE_", "TAB_",
              "DIG", "EL", "STTC"},
-    "STE": {"STE_"}, "STD": {"STD_"}, "LOWV": {"LVOLT"}, "NORM": {"NORM"},
+    "STE": {"STE_"}, "STD": {"STD_"}, "STD_desc": {"STD_"},
+    # ischemic gold: ischemia statements (ISC*) + any MI statement + STD_ itself
+    "STD_isch": {"ISC_", "ISCAL", "ISCIN", "ISCIL", "ISCAS", "ISCLA", "ISCAN", "STD_"} | _MI, "LOWV": {"LVOLT"}, "NORM": {"NORM"}, "PACE": {"PACE"},
 }
 # AF_AFL is predicted by the AF rule or the spectral flutter rule
 PRED["AF_AFL"] = lambda c: "ecg.atrial_fibrillation" in c or "ecg.atrial_flutter" in c
+PRED["STE_acute"] = PRED["STE"]   # same prediction, scored against the infarction_stadium1-based gold
 CLASS_DESC = {
     "AF": "atrial fibrillation (AFIB)", "AF_AFL": "AF or flutter (AFIB+AFLT)", "AV1": "1st-degree AV block (1AVB)",
     "AV2": "2nd-degree AV block (2AVB)", "AV3": "3rd-degree AV block (3AVB)",
@@ -319,7 +328,10 @@ CLASS_DESC = {
     "RAE": "right atrial enlargement", "LQT": "long QT (LNGQT)", "SBRAD": "sinus bradycardia", "STACH": "sinus tachycardia",
     "SR": "sinus rhythm", "MI_any": "any MI (Q waves or ST elevation)", "MI_inferior": "inferior MI (IMI etc.)",
     "MI_anterior": "anterior/anteroseptal MI", "MI_lateral": "lateral MI", "STTC": "ST/T change (any)",
-    "STE": "ST elevation (STE_)", "STD": "ST depression (STD_)", "LOWV": "low voltage (LVOLT)", "NORM": "NORM",
+    "STE": "ST elevation (STE_)", "STD_desc": "ST depression, descriptive (st_depression_* OR strain) vs STD_",
+    "STD_isch": "ST depression, ischemic (st_depression_* only) vs ISC*/MI/STD_",
+    "STE_acute": "ST elevation vs acute-MI gold (MI + stadium I/I-II)", "STD": "ST depression (STD_)", "LOWV": "low voltage (LVOLT)", "NORM": "NORM",
+    "PACE": "pacemaker rhythm (PACE)",
 }
 
 
@@ -346,9 +358,19 @@ def parse_scp(rec: dict) -> dict[str, float]:
     return out
 
 
-def gold_classes(scp: dict[str, float]) -> set[str]:
+ACUTE_STADIUMS = ("Stadium I", "Stadium I-II")   # PTB-XL infarction_stadium1 values meaning an acute/early infarct (ST elevation expected)
+
+
+def gold_classes(scp: dict[str, float], stadium: Optional[str] = None) -> set[str]:
+    """Gold classes of one record. A code is positive when its likelihood is >= 50 or 0 (non-diagnostic statements).
+
+    STE_acute (extra gold, R2): any MI code in the scp_codes AND infarction_stadium1 in ACUTE_STADIUMS. The old STE gold
+    (scp statement STE_) is kept unchanged; STE_ is annotated inconsistently in PTB-XL, STE_acute is the coherent one."""
     pos = {k for k, v in scp.items() if v >= 50 or v == 0}
-    return {c for c, codes in GOLD_SCP.items() if pos & codes}
+    out = {c for c, codes in GOLD_SCP.items() if pos & codes}
+    if (pos & _MI) and str(stadium or "").strip() in ACUTE_STADIUMS:
+        out.add("STE_acute")
+    return out
 
 
 def ptbxl_task(rec: dict) -> dict:
@@ -371,6 +393,8 @@ def ptbxl_task(rec: dict) -> dict:
             "n_beats": len(an.r_peaks_ms), "warnings": len(an.warnings), "t_load_s": round(t1 - t0, 3),
             "t_analyze_s": round(t2 - t1, 3), "scp": parse_scp(rec),
             "axis": (rec.get("extra") or {}).get("heart_axis"),
+            "stadium1": (rec.get("extra") or {}).get("infarction_stadium1"),
+            "stj_mv": {m.lead: _num(m.st_j_mv) for m in an.lead_measurements},   # ST at the J point per lead, mV (R2: vs PTB-XL+ 12SL)
             "age": (rec.get("extra") or {}).get("age"), "sex": (rec.get("extra") or {}).get("sex")}
 
 
@@ -530,7 +554,76 @@ def image_task(rec: dict) -> dict:
 # ---------------------------------------------------------------------------------------------
 # execution
 # ---------------------------------------------------------------------------------------------
-TASKS = {"ludb": ludb_task, "ptbxl": ptbxl_task, **{s: image_task for s in IMAGE_SOURCES}}
+def qtdb_gold(base: str, ext: str = "q1c") -> list[dict]:
+    """QTDB manual annotations (cardiologist 1, 'q1c'): [{n:(on,pk,off), t_off|None}] in ms. QTDB marks the T wave
+    only by its peak and end (no onset)."""
+    import wfdb
+    fs = float(wfdb.rdheader(base).fs)
+    ms = 1000.0 / fs
+    ann = wfdb.rdann(base, ext)
+    sym, smp = list(ann.symbol), list(ann.sample)
+    beats = []
+    for i in range(len(sym) - 2):
+        if sym[i] == "(" and sym[i + 1] == "N" and sym[i + 2] == ")":
+            b = {"n": (smp[i] * ms, smp[i + 1] * ms, smp[i + 2] * ms), "t_off": None}
+            if i + 4 < len(sym) and sym[i + 3] == "t" and sym[i + 4] == ")":
+                b["t_off"] = smp[i + 4] * ms
+            beats.append(b)
+    return beats
+
+
+def qtdb_task(rec: dict) -> dict:
+    """External delineation test on QTDB (2 leads, 250 Hz): QRS onset/offset and T offset of annotated beats vs our
+    analysed lead. Beats matched by R peak (+-75 ms)."""
+    from app.ecg.analysis import analyze_signal
+    from app.ecg.ingest import load_ecg
+    p = resolve("qtdb", rec["path"])
+    base = str(p.with_suffix(""))
+    gold = qtdb_gold(base)
+    sig = load_ecg(Path(base + ".hea"))
+    an = analyze_signal(sig, rec["id"])
+    rpk = np.array(an.r_peaks_ms)
+    wv: dict[tuple, Any] = {}
+    for w in an.waves:
+        wv.setdefault((w.beat_index, w.kind.value), w)
+    err: dict[str, list] = defaultdict(list)
+    cnt = {"gold_qrs": len(gold), "matched": 0}
+    for b in gold:
+        if len(rpk) == 0:
+            break
+        j = int(np.argmin(np.abs(rpk - b["n"][1])))
+        if abs(rpk[j] - b["n"][1]) > BEAT_MATCH_MS:
+            continue
+        cnt["matched"] += 1
+        q = wv.get((j, "QRS"))
+        if q is not None and q.offset_ms is not None:
+            err["qrs_on"].append(q.onset_ms - b["n"][0])
+            err["qrs_off"].append(q.offset_ms - b["n"][2])
+        t = wv.get((j, "T"))
+        if t is not None and t.offset_ms is not None and b["t_off"] is not None:
+            err["t_off"].append(t.offset_ms - b["t_off"])
+    return {"err": dict(err), "cnt": cnt}
+
+
+def report_qtdb(res: dict[str, dict]) -> str:
+    ok = [r for r in res.values() if r["ok"]]
+    if not ok:
+        return "No QTDB results."
+    agg: dict[str, list] = defaultdict(list)
+    for r in ok:
+        for k, v in r["data"]["err"].items():
+            agg[k] += v
+    rows = ["| Fiducial | N | error ours-gold mean +- SD (ms) | within CSE tol |", "|---|---|---|---|"]
+    for k, nm in (("qrs_on", "QRS onset"), ("qrs_off", "QRS offset"), ("t_off", "T offset")):
+        e = np.array(agg.get(k, []), float)
+        if not len(e):
+            continue
+        tol = CSE_TOL[k]
+        rows.append(f"| {nm} | {len(e)} | {e.mean():+.1f} +- {e.std():.1f} | {np.mean(np.abs(e) <= tol) * 100:.1f}% (tol {tol} ms) |")
+    return f"{len(ok)} QTDB records (cardiologist 1 'q1c', analysed lead V5)\n\n" + "\n".join(rows)
+
+
+TASKS = {"ludb": ludb_task, "qtdb": qtdb_task, "ptbxl": ptbxl_task, **{s: image_task for s in IMAGE_SOURCES}}
 
 
 def _worker(args):
@@ -560,8 +653,13 @@ CACHE_TAG = ""   # set by --tag: separate cache file, report printed to stdout, 
 SPLIT = "all"   # --split dev|test|all: PTB-XL strat_fold 1-8 = dev, 9-10 = official test folds
 
 
+SET = "default"  # --set large: frozen class-enriched PTB-XL dev sample (bench/lists/ptbxl_large_dev.json, PTB-XL 1.0.3 full)
+
+
 def ptbxl_fold_map() -> dict[str, int]:
     out = {}
+    if SET == "large":
+        out.update({k: int(v) for k, v in ptbxl_large.load_list()["ids"].items()})
     for r in read_manifest("ptbxl"):
         fo = (r.get("extra") or {}).get("strat_fold")
         if fo not in (None, ""):
@@ -587,6 +685,11 @@ def litfl_split_of(rec: dict) -> str:
     return "dev" if h < 70 else "test"
 
 
+def ludb_split_of(rid: str) -> str:
+    """dev / test of a LUDB record id (frozen in bench/splits.json)."""
+    return splits.split_of("ludb", rid)
+
+
 RECORD_RANGE: Optional[tuple[int, int]] = None   # set by --records A-B (numeric suffix of the record id, inclusive)
 
 
@@ -608,7 +711,7 @@ def load_cache(source: str) -> dict[str, dict]:
 
 
 def run_source(source: str, limit: Optional[int], workers: int, force: bool) -> int:
-    recs = read_manifest(source)
+    recs = ptbxl_large.large_dev_records(DATA_ROOT) if (SET == "large" and source == "ptbxl") else read_manifest(source)
     recs = [r for r in recs if source != "ptbxl" or r.get("kind", "signal") != "image"]
     if source in IMAGE_SOURCES:
         recs = [r for r in recs if r.get("kind", "image") == "image"]
@@ -816,8 +919,7 @@ def _prf(tp, fp, fn, tn):
 def _ci(k, n):
     if n <= 0:
         return "-"
-    lo, hi = wilson(k, n)
-    return f"{100 * k / n:.0f} [{max(0, 100 * lo):.0f}-{100 * hi:.0f}]"
+    return fmt_ci(*bootstrap_prop_ci(k, n))
 
 
 def axis_class(a):
@@ -838,8 +940,22 @@ def ptbxl_prevalence() -> dict[str, float]:
     with p.open(encoding="utf-8") as f:
         for r in csv.DictReader(f):
             n += 1
-            cnt.update(gold_classes(parse_scp({"extra": {"scp_codes": r.get("scp_codes", "")}})))
+            cnt.update(gold_classes(parse_scp({"extra": {"scp_codes": r.get("scp_codes", "")}}), r.get("infarction_stadium1")))
     return {c: v / n for c, v in cnt.items()} if n else {}
+
+
+_STADIUM: dict[str, str] = {}
+
+
+def _stadium_lookup() -> dict[str, str]:
+    """rid -> infarction_stadium1 from the PTB-XL database csv (fallback for caches written before the field was stored)."""
+    if not _STADIUM:
+        try:
+            for r in ptbxl_large.load_database(ptbxl_large.database_csv(DATA_ROOT)):
+                _STADIUM[ptbxl_large.rid_of(r)] = r.get("infarction_stadium1", "")
+        except FileNotFoundError:
+            _STADIUM["__none__"] = ""
+    return _STADIUM
 
 
 def report_ptbxl(res: dict[str, dict]) -> tuple[str, dict]:
@@ -850,7 +966,7 @@ def report_ptbxl(res: dict[str, dict]) -> tuple[str, dict]:
     recs = []
     for r in ok:
         d = r["data"]
-        recs.append({"id": r["id"], "gold": gold_classes(d["scp"]), "scp": d["scp"], "codes": {f["code"] for f in d["findings"]},
+        recs.append({"id": r["id"], "gold": gold_classes(d["scp"], d.get("stadium1") or _stadium_lookup().get(r["id"])), "scp": d["scp"], "codes": {f["code"] for f in d["findings"]},
                      "sev": {f["code"]: f["sev"] for f in d["findings"]}, "gm": d["gm"], "axis": d.get("axis")})
     N = len(recs)
     rows, worst_rows, conf_rows = [], [], []
@@ -885,16 +1001,17 @@ def report_ptbxl(res: dict[str, dict]) -> tuple[str, dict]:
         adj = "-"
         if pv and se == se and sp == sp and (se * pv + (1 - sp) * (1 - pv)) > 0:
             adj = f"{100 * se * pv / (se * pv + (1 - sp) * (1 - pv)):.0f} (prev {100 * pv:.1f}%)"
-        rows.append([c, CLASS_DESC[c], npos, tp, fp, _ci(tp, npos), _ci(tn, tn + fp), _ci(tp, tp + fp),
-                     adj, fmt(f1, 2)])
+        bs = bootstrap_binary_ci(tp, fp, fn, tn)
+        rows.append([c, CLASS_DESC[c], npos, tp, fp, fmt_ci(*bs["sens"]), fmt_ci(*bs["spec"]), fmt_ci(*bs["ppv"]),
+                     fmt_ci(*bs["acc"]), adj, fmt(f1, 2)])
         head[c] = (se, sp, ppv, f1, npos)
         if npos + fp:
             top_fp = ", ".join(f"{k}:{v}" for k, v in fp_gold.most_common(4)) or "-"
             top_fn = ", ".join(f"{k}:{v}" for k, v in fn_pred.most_common(4)) or "-"
             conf_rows.append([c, f"FP gold labels -> {top_fp}", f"FN our findings -> {top_fn}"])
             worst_rows.append([c, ", ".join(fps[:5]) or "-", ", ".join(fns[:5]) or "-"])
-    t1 = table(rows, ["Class", "Meaning", "N pos", "TP", "FP", "Sens % [95% CI]", "Spec % [95% CI]",
-                      "PPV % [95% CI] (this sample)", "PPV % at full-PTB-XL prevalence", "F1"])
+    t1 = table(rows, ["Class", "Meaning", "N pos", "TP", "FP", "Sens [IC95% bootstrap]", "Spec [IC95%]",
+                      "PPV [IC95%] (this sample)", "Acc [IC95%]", "PPV % at full-PTB-XL prevalence", "F1"])
     # NORM agreement
     norm = [r for r in recs if "NORM" in r["gold"]]
     abn = [r for r in recs if "NORM" not in r["gold"]]
@@ -908,6 +1025,11 @@ def report_ptbxl(res: dict[str, dict]) -> tuple[str, dict]:
         ["gold non-NORM -> we say within normal limits (missed)", pct(sum(1 for r in abn if "ecg.within_normal_limits" in r["codes"]), len(abn), True)],
     ]
     t2 = table(nrows, ["Normal vs abnormal screening", "Rate"])
+    lost = [r for r in recs if PRED["STD_desc"](r["codes"]) and not PRED["STD_isch"](r["codes"])]
+    lost_isch = [r for r in lost if "STD_isch" in r["gold"]]
+    lost_std = [r for r in lost if "STD" in r["gold"]]
+    std_note = (f"Cases counted as STD only through secondary_repolarization_lvh (lost by the ischemic definition): {len(lost)}; "
+                f"with ischemic gold label (ISC*/MI/STD_): {len(lost_isch)}; with STD_ label: {len(lost_std)}.")
     # HR checks
     hrows = []
     for cls, lo, hi in (("SR", 60, 100), ("STACH", 100, 999), ("SBRAD", 0, 60)):
@@ -939,10 +1061,13 @@ def report_ptbxl(res: dict[str, dict]) -> tuple[str, dict]:
     body = (f"{N} records analysed ({len(bad)} failed). Timing: {_timing(ok)}. Ground truth = SCP statements in PTB-XL "
             "(a code counts as positive when likelihood >= 50 or 0 for non-diagnostic statements; all other records are "
             "negatives, so **specificity/PPV are lower bounds because absent statements are not proof of absence** and "
-            "labels are known to be noisy). The collector's PTB-XL subset is **class-enriched** (not the natural prevalence), so "
+            "labels are known to be noisy). **STE_ is annotated inconsistently in PTB-XL, so STE is scored against two golds: STE_ (statement, "
+            "kept) and STE_acute = any MI statement with infarction_stadium1 in {'Stadium I', 'Stadium I-II'} (same prediction).** "
+            "The collector's PTB-XL subset is **class-enriched** (not the natural prevalence), so "
             "sample PPV is not prevalence-valid: the extra column re-computes PPV from sensitivity/specificity at the natural prevalence "
             "in the full ptbxl_database.csv (an approximation). Rare classes have wide CIs.\n\n"
             "### Per-class performance\n\n" + t1 +
+            "\n\n### STD split (descriptive vs ischemic)\n\n" + std_note +
             "\n\n### Normal-vs-abnormal screening\n\n" + t2 + "\n\n### Heart rate vs rhythm statements\n\n" + t3 +
             "\n\n### QRS axis vs metadata\n\n" + t4 + "\n\n### Confusion highlights\n\n" + cmt2 +
             "\n\n### Example ids for debugging\n\n" + cmt)
@@ -1052,20 +1177,24 @@ def build_report() -> Path:
     summ = []
     allr = {s: load_cache(s) for s in ["ludb", "ptbxl", *IMAGE_SOURCES]}
     for s in list(allr):  # only records of the current manifest (caches may hold ids from older/other selections)
-        ids = {r["id"] for r in read_manifest(s)}
+        ids = {r["id"] for r in (ptbxl_large.large_dev_records(DATA_ROOT) if (SET == "large" and s == "ptbxl") else read_manifest(s))}
         if ids:
             allr[s] = {k: v for k, v in allr[s].items() if k in ids}
     missing = [s for s in ["ludb", "ptbxl", *IMAGE_SOURCES] if not allr[s]]
     if SPLIT != "all":
         _folds = ptbxl_fold_map()
         allr["ptbxl"] = {k: v for k, v in allr["ptbxl"].items() if in_split(k, SPLIT, _folds)}
-    if allr["ludb"]:
-        body, h = report_ludb(allr["ludb"])
-        sections.append(("LUDB: wave delineation vs cardiologist annotations", body))
+    for part, label in (("dev", "dev, records 1-160"), ("test", "TEST, records 161-200")):
+        sub = {k: v for k, v in allr["ludb"].items() if ludb_split_of(k) == part}
+        if not sub:
+            continue
+        body, h = report_ludb(sub)
+        sections.append((f"LUDB {label}: wave delineation vs cardiologist annotations", body))
         if h:
-            summ.append(["Delineation: QRS on/off within CSE tol", f"{100 * h['qrs_on_within'][0] / max(1, h['qrs_on_within'][1]):.0f}% / {100 * h['qrs_off_within'][0] / max(1, h['qrs_off_within'][1]):.0f}%", f"LUDB, {h['N']} records"])
-            summ.append(["Delineation: P onset / T offset within CSE tol", f"{100 * h['p_on_within'][0] / max(1, h['p_on_within'][1]):.0f}% / {100 * h['t_off_within'][0] / max(1, h['t_off_within'][1]):.0f}%", f"LUDB, {h['N']} records"])
-            summ.append(["Detection sensitivity QRS / P / T", f"{100 * h['qrs_se'][0] / max(1, h['qrs_se'][1]):.0f}% / {100 * h['p_se'][0] / max(1, h['p_se'][1]):.0f}% / {100 * h['t_se'][0] / max(1, h['t_se'][1]):.0f}%", f"LUDB, {h['qrs_se'][1]} beats"])
+            tag = f"LUDB {part}, {h['N']} records"
+            summ.append([f"Delineation [{part}]: QRS on/off within CSE tol", f"{100 * h['qrs_on_within'][0] / max(1, h['qrs_on_within'][1]):.0f}% / {100 * h['qrs_off_within'][0] / max(1, h['qrs_off_within'][1]):.0f}%", tag])
+            summ.append([f"Delineation [{part}]: P onset / T offset within CSE tol", f"{100 * h['p_on_within'][0] / max(1, h['p_on_within'][1]):.0f}% / {100 * h['t_off_within'][0] / max(1, h['t_off_within'][1]):.0f}%", tag])
+            summ.append([f"Detection sensitivity [{part}] QRS / P / T", f"{100 * h['qrs_se'][0] / max(1, h['qrs_se'][1]):.0f}% / {100 * h['p_se'][0] / max(1, h['p_se'][1]):.0f}% / {100 * h['t_se'][0] / max(1, h['t_se'][1]):.0f}%", f"{tag}, {h['qrs_se'][1]} beats"])
     if allr["ptbxl"]:
         body, h = report_ptbxl(allr["ptbxl"])
         sections.append(("PTB-XL: diagnostic statements", body))
@@ -1106,21 +1235,29 @@ def _write(head: str, sections) -> Path:
 # ---------------------------------------------------------------------------------------------
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--source", default="all", choices=["ludb", "ptbxl", "images", "all", *IMAGE_SOURCES])
+    ap.add_argument("--source", default="all", choices=["ludb", "qtdb", "ptbxl", "images", "all", "code_test", *IMAGE_SOURCES])
+    ap.add_argument("--i-know-this-is-the-final-external-test", action="store_true", dest="final_ext",
+                    help="required (and usable ONCE, marker data/bench/ecg/code_test.RUN) for --source code_test, the final external test")
     ap.add_argument("--limit", type=int, default=None, help="max records per source (seeded random sample)")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     ap.add_argument("--force", action="store_true", help="ignore the cache and recompute")
     ap.add_argument("--report-only", action="store_true")
     ap.add_argument("--split", default="all", choices=["all", "dev", "test"],
                     help="PTB-XL split by strat_fold: dev = folds 1-8, test = folds 9-10 (official test folds)")
+    ap.add_argument("--set", default="default", choices=["default", "large"], dest="pset",
+                    help="PTB-XL record set: default = collector manifest (3000 records); large = frozen class-enriched DEV sample "
+                         "(bench/lists/ptbxl_large_dev.json, folds 1-8 only, needs datasets/ptbxl_full); use with --split dev")
     ap.add_argument("--records", default=None, help="restrict to numeric id range A-B (inclusive), e.g. 1-160 (LUDB dev) / 161-200 (test)")
     ap.add_argument("--tag", default="", help="cache-file suffix; with --tag only the LUDB table is printed and docs are not rewritten")
     ap.add_argument("--litfl-split", default="all", choices=["all", "dev", "test"],
                     help="LITFL images: deterministic page-level split (dev ~70%%, test ~30%%); prints the image report to stdout "
                          "and leaves docs/benchmarks/ecg.md untouched")
     a = ap.parse_args(argv)
-    global CACHE_TAG, RECORD_RANGE, SPLIT, LITFL_SPLIT
+    global CACHE_TAG, RECORD_RANGE, SPLIT, LITFL_SPLIT, SET
     SPLIT = a.split
+    SET = a.pset
+    if SET == "large" and SPLIT != "dev":
+        ap.error("--set large is a DEV sample: use --split dev (folds 9-10 are BURNED and never listed)")
     LITFL_SPLIT = a.litfl_split
     if LITFL_SPLIT != "all" and not a.tag:
         a.tag = f"_split_{LITFL_SPLIT}"
@@ -1128,6 +1265,13 @@ def main(argv=None) -> int:
         lo, hi = a.records.split("-")
         RECORD_RANGE = (int(lo), int(hi))
     CACHE_TAG = a.tag
+    if a.source == "code_test":   # guarded one-shot external test (bench/code_test.py); never part of "all"
+        from bench import code_test
+        try:
+            return code_test.run_final(a.final_ext, a.workers, OUT_ROOT, head="")
+        except code_test.FinalTestGuardError as e:
+            print(f"REFUSED: {e}", file=sys.stderr)
+            return 2
     srcs = {"all": ["ludb", "ptbxl", *IMAGE_SOURCES], "images": IMAGE_SOURCES}.get(a.source, [a.source])
     if not a.report_only:
         for s in srcs:
@@ -1137,6 +1281,9 @@ def main(argv=None) -> int:
         print(report_images({"litfl": res})[0])
         return 0
     if a.tag:
+        if srcs == ["qtdb"]:
+            print(report_qtdb(load_cache("qtdb")))
+            return 0
         body, _ = report_ludb(load_cache("ludb")) if "ludb" in srcs else ("", {})
         print(body.split("### Per-lead")[0])
         return 0

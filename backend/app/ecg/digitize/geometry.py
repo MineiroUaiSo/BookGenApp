@@ -54,6 +54,14 @@ def _order_quad(pts: np.ndarray) -> np.ndarray:
     return np.float32([pts[np.argmin(s)], pts[np.argmax(d)], pts[np.argmax(s)], pts[np.argmin(d)]])
 
 
+def _quad_ok(q: np.ndarray, w: int, h: int) -> bool:
+    """A usable paper quad: 4 distinct corners, convex-ish area >= 35% of the frame, no collapsed side."""
+    x, y = q[:, 0], q[:, 1]
+    area = 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+    sides = np.linalg.norm(q - np.roll(q, -1, axis=0), axis=1)
+    return bool(area >= 0.35 * w * h and sides.min() >= 0.25 * min(w, h))
+
+
 def find_paper_quad(rgb: np.ndarray):
     """Return ordered quad (TL,TR,BR,BL) in full-res pixels, or None if the paper fills the frame."""
     h, w = rgb.shape[:2]
@@ -63,6 +71,11 @@ def find_paper_quad(rgb: np.ndarray):
     gray = ndi.gaussian_filter(gray, 2)
     thr = _otsu(gray[::2, ::2].ravel())
     mask = gray > thr
+    # pink/red printed grid marks paper even in a shadowed corner whose brightness matches a light table
+    diff = ndi.gaussian_filter(small[..., 0].astype(np.float32) - small[..., 1].astype(np.float32), 6)
+    hi = float(np.percentile(diff, 95))
+    if hi > 6.0:
+        mask = mask | (diff > 0.4 * hi)
     if mask.mean() > 0.94 or mask.mean() < 0.2:
         return None
     mask = ndi.binary_closing(mask, iterations=3)
@@ -94,6 +107,12 @@ def find_paper_quad(rgb: np.ndarray):
         quad = np.array([[xs[s.argmin()], ys[s.argmin()]], [xs[d.argmax()], ys[d.argmax()]],
                          [xs[s.argmax()], ys[s.argmax()]], [xs[d.argmin()], ys[d.argmin()]]], np.float32)
     q = _order_quad(quad) / (sc if sc < 1 else 1.0)
+    if not _quad_ok(q, w, h):  # degenerate corners (paper cut by the frame): try the min-area box, else leave unrectified
+        if cv2 is None:
+            return None
+        q = _order_quad(cv2.boxPoints(cv2.minAreaRect(hull))) / (sc if sc < 1 else 1.0)
+        if not _quad_ok(q, w, h):
+            return None
     # paper fills the frame (axis-aligned quad hugging the image borders) -> nothing to rectify
     tol = 0.03
     if (q[:, 0].min() < tol * w and q[:, 1].min() < tol * h and q[:, 0].max() > (1 - tol) * w
@@ -165,13 +184,26 @@ def rotate_image(rgb: np.ndarray, deg: float) -> np.ndarray:
 
 def rectify(rgb: np.ndarray):
     """Returns (rectified rgb, info dict)."""
-    info = {"quad": None, "skew_deg": 0.0}
+    info = {"quad": None, "skew_deg": 0.0, "homography": None, "homography_params": None,
+            "homography_reason": None}
     quad = find_paper_quad(rgb)
     if quad is not None:
         rgb = warp_quad(rgb, quad)
         info["quad"] = quad.tolist()
+    if cv2 is not None:  # perspective left after the paper quad (or the whole keystone when the sheet fills the frame)
+        from . import perspective
+        try:
+            H, hinfo = perspective.fit_grid_homography(rgb)
+        except Exception:  # pragma: no cover - never let the refinement break digitisation
+            H, hinfo = None, {"reason": "error"}
+        info["homography_reason"] = hinfo.get("reason")
+        if H is not None:
+            rgb = perspective.apply_homography(rgb, H)
+            info["homography"] = H.tolist()
+            info["homography_params"] = hinfo.get("params")
     ang = estimate_skew_deg(rgb)
-    info["skew_deg"] = ang
+    # total rotation removed, in the estimate_skew_deg convention (the homography's rotation has the opposite sign)
+    info["skew_deg"] = ang - (info["homography_params"][0] if info["homography_params"] else 0.0)
     # estimate_skew rotates the *content* by `ang` to align; apply same convention
     rgb = rotate_image(rgb, ang)
     return rgb, info

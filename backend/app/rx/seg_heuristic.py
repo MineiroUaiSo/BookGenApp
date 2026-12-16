@@ -4,6 +4,9 @@ Orientation convention for frontal chest: standard display, patient's RIGHT on i
 """
 from __future__ import annotations
 
+import hashlib
+import time
+from collections import OrderedDict
 from typing import Optional
 
 import numpy as np
@@ -11,6 +14,7 @@ from scipy import ndimage as ndi
 from skimage.feature import hessian_matrix
 from skimage.filters import gaussian, sato, threshold_multiotsu, threshold_otsu
 from skimage.measure import label, regionprops
+from skimage.transform import resize
 from skimage.morphology import closing as _closing, convex_hull_image, disk, opening as _opening
 
 
@@ -51,16 +55,18 @@ def _clean(mask: np.ndarray, r: int) -> np.ndarray:
     return bopen(m, disk(max(1, r // 2)))
 
 
-def dark_components(s: np.ndarray, min_area_frac: float = 0.015):
-    """Dark, non-border-connected, central components. Returns (list of regionprops, lab, threshold)."""
+def dark_components(s: np.ndarray, min_area_frac: float = 0.015, thr: Optional[float] = None, r_frac: float = 0.006):
+    """Dark, non-border-connected, central components. Returns (list of regionprops, lab, threshold).
+
+    thr: fixed threshold (default: Otsu of the central crop); r_frac: opening radius as a fraction of the image side."""
     H, W = s.shape
     y0, y1, x0, x1 = int(.05 * H), int(.95 * H), int(.08 * W), int(.92 * W)
     crop = s[y0:y1, x0:x1]
     if crop.std() < 1e-4:
         return [], None, 0.0
-    t = threshold_otsu(crop)
+    t = threshold_otsu(crop) if thr is None else thr
     dark = s < t
-    r = max(1, int(round(0.006 * max(H, W))))
+    r = max(1, int(round(r_frac * max(H, W))))
     dark = bopen(dark, disk(r))
     lab = label(dark)
     cands = []
@@ -79,17 +85,93 @@ def dark_components(s: np.ndarray, min_area_frac: float = 0.015):
     return cands, lab, float(t)
 
 
-def find_lung_pair(s: np.ndarray) -> Optional[dict]:
-    """Return {'img_left': mask, 'img_right': mask, 't': thr} or None."""
+def _lung_thresholds(s: np.ndarray) -> list[Optional[float]]:
+    """Candidate thresholds: Otsu (None) first, then the lowest multi-Otsu class boundary (lungs are the darkest
+    non-air tissue; plain Otsu lumps them with the air/background in low-contrast portable films)."""
     H, W = s.shape
-    cands, lab, t = dark_components(s)
+    crop = s[int(.05 * H):int(.95 * H), int(.08 * W):int(.92 * W)]
+    out: list[Optional[float]] = [None]
+    if crop.std() < 1e-4:
+        return out
+    try:
+        t0 = float(threshold_multiotsu(crop, 3)[0])
+        out += [t0, 0.9 * t0]
+    except Exception:
+        pass
+    return out
+
+
+LUNG_SEARCH_PX = 384          # morphology runs at this size on the long side; masks are rescaled back
+LUNG_MAX_TRIES = 9            # (threshold, opening-radius) attempts per image; a cap of 3 lost ~0.014 lung Dice on JSRT
+LUNG_TIME_BUDGET_S = 1.0      # CPU-time budget per image (checked between attempts; process time keeps it load-independent)
+_LUNG_CACHE_SIZE = 8
+_lung_cache: "OrderedDict[tuple, Optional[dict]]" = OrderedDict()
+
+
+def _lung_key(s: np.ndarray) -> tuple:
+    """Cheap content key (shape + hash of a decimated copy) so a recycled id() can never hit a stale entry."""
+    sample = np.ascontiguousarray(s[::16, ::16])
+    return (s.shape, hashlib.blake2b(sample.tobytes(), digest_size=8).digest())
+
+
+def _upscale_pair(pair: dict, shape: tuple[int, int]) -> dict:
+    out = dict(pair)
+    for k in ("img_left", "img_right"):
+        out[k] = resize(pair[k].astype(np.uint8), shape, order=0, preserve_range=True, anti_aliasing=False) > 0
+    return out
+
+
+def _search_lung_pair(s: np.ndarray) -> Optional[dict]:
+    t_start = time.process_time()
+    attempts = [(t_, r_) for r_ in (0.006, 0.015, 0.025) for t_ in _lung_thresholds(s)][:LUNG_MAX_TRIES]
+    for k, (thr, rf) in enumerate(attempts):
+        if k > 0 and time.process_time() - t_start > LUNG_TIME_BUDGET_S:
+            break
+        cands, lab, t = dark_components(s, thr=thr, r_frac=rf)
+        pair = _pair_from(s, cands, lab, t, strict=k > 0)
+        if pair is not None:
+            return pair
+    return None
+
+
+def find_lung_pair(s: np.ndarray) -> Optional[dict]:
+    """Return {'img_left': mask, 'img_right': mask, 't': thr} or None.
+
+    Tries the classic Otsu pass first; if no plausible lung pair comes out (low contrast, lungs fused to the
+    outside air through the arms/lateral skin, burned-in text), retries with lower thresholds and larger openings.
+    The search runs on a reduced copy (LUNG_SEARCH_PX), is capped at LUNG_MAX_TRIES attempts and LUNG_TIME_BUDGET_S of CPU time,
+    and the result (including a negative one) is memoised per image in a small LRU, because view detection and
+    segmentation both ask for it."""
+    key = _lung_key(s)
+    if key in _lung_cache:
+        _lung_cache.move_to_end(key)
+        return _lung_cache[key]
+    H, W = s.shape
+    scale = max(H, W) / LUNG_SEARCH_PX
+    if scale > 1.0:
+        small = resize(s, (max(8, int(round(H / scale))), max(8, int(round(W / scale)))),
+                       order=1, anti_aliasing=True).astype(s.dtype)
+        pair = _search_lung_pair(small)
+        if pair is not None:
+            pair = _upscale_pair(pair, (H, W))
+    else:
+        pair = _search_lung_pair(s)
+    _lung_cache[key] = pair
+    while len(_lung_cache) > _LUNG_CACHE_SIZE:
+        _lung_cache.popitem(last=False)
+    return pair
+
+
+def _pair_from(s: np.ndarray, cands, lab, t: float, strict: bool = False) -> Optional[dict]:
+    H, W = s.shape
     if not cands:
         return None
     r = max(2, int(round(0.01 * max(H, W))))
     first = cands[0]
     second = None
     for c in cands[1:]:
-        if abs(c.centroid[1] - first.centroid[1]) >= 0.15 * W and c.area >= 0.25 * first.area:
+        if (abs(c.centroid[1] - first.centroid[1]) >= 0.15 * W and c.area >= 0.25 * first.area
+                and (not strict or abs(c.centroid[0] - first.centroid[0]) < 0.2 * H)):
             second = c
             break
     if second is not None:
@@ -187,6 +269,13 @@ def segment_chest_frontal(s: np.ndarray, lungs: Optional[dict] = None) -> Option
     heart[int(y0 + 0.88 * Hl):] = False       # below this the gap includes cardiophrenic/subdiaphragmatic spaces
     heart = bopen(heart, disk(max(1, int(0.004 * W))))
     heart = _largest(heart) if heart.any() else heart
+    if not heart.any() and valid.any():
+        # fallback (hazy/small lung masks): take the inter-lung gap over the lower half of the rows where both lungs exist
+        vy = np.nonzero(valid)[0]
+        h2 = gap.copy()
+        h2[:vy[len(vy) // 2]] = False
+        h2[int(y0 + 0.88 * Hl):] = False
+        heart = _largest(h2) if h2.any() else h2
     med = gap.copy()
     med[heart_top:] = False
     med[: max(0, int(y0 - 0.04 * Hl))] = False
@@ -430,6 +519,17 @@ def segment_chest_lateral(s: np.ndarray, posterior: Optional[str] = None,
         out["trachea"] = lab == best
     if found.get("from_hint"):
         out.update(_lateral_templates(s, lung, t, posterior))
+    # M1: SÓ campo pulmonar e diafragma vêm do sinal de imagem (seg_lateral); coração, coluna, esterno e traqueia
+    # seguem exatamente os priors acima (a heurística de coração do seg_lateral reduziu o IoU de 0,441 para 0,401).
+    from . import seg_lateral
+    hint_ok = lung_hint is not None and lung_hint.shape == s.shape and lung_hint.sum() > 0.04 * H * W
+    by_signal = seg_lateral.segment_lateral(s, posterior, lung_hint if hint_ok else None)
+    if by_signal is not None:
+        out["lung_field"] = by_signal["lung_field"]
+        out["diaphragm"] = by_signal["diaphragm"]
+    # priors geométricos nunca são apresentados como medida
+    out["_estimativa"] = tuple(k for k in ("spine", "sternum", "heart", "trachea")
+                               if k in out and (k in ("spine", "sternum") or found.get("from_hint")))
     return out
 
 

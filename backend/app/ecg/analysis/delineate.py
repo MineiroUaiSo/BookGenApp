@@ -16,10 +16,24 @@ from scipy.signal import find_peaks
 TANGENT_T = True
 P50_K = 2.0
 G_THR = 0.02
-LEAD_THR = 0.05
+# E2: per-lead QRS borders from the smoothed velocity (fractions of the lead's peak velocity); the global
+# borders are the k-th earliest onset / k-th latest offset over leads at a lower (more sensitive) fraction.
+LEAD_THR_ON = 0.03
+LEAD_THR_OFF = 0.06
+GLOBAL_THR = 0.03
+VEL_SMOOTH_MS = 20      # smoothing of the lead before differentiating (slow q septal / delta starts)
+BORDER_EXT_MS = 20      # how far before the preliminary global QRS onset the lead scan may reach
+BORDER_EXT_OFF_MS = 14  # ... and after the offset (kept short: ST elevation must not be absorbed into the QRS)
+LEAD_CLAMP_MS = 5       # a lead border may not stray from the median lead border by more than this
+T_END_SHIFT_MS = 10
+GLOBAL_RANK = 1         # 0 = extreme lead, 1 = second most extreme (robust to one outlier lead)
 P_SIG = 0.8
+P_ON_RANK = -1   # global P onset = median over the leads with a significant P (was: earliest, +~12 ms PR bias vs 12SL)
 P_PROM = 0.015
 P_NK = 3.0
+P_PROM_PRIOR = 0.005   # weaker P accepted only at the median-beat P position (see delineate_beat p_prior)
+P_NK_PRIOR = 1.5
+P_PRIOR_TOL_MS = 50
 P_FRAC = 0.04
 CORE_FRAC = 0.10
 SKIRT_MS = 60
@@ -54,6 +68,7 @@ class LeadDel:
     t: Optional[WaveSeg] = None
     u: Optional[WaveSeg] = None
     noise: float = 0.0
+    st_base: Optional[float] = None   # isoelectric reference for ST (PR segment / TP fallback); None -> base
 
 
 @dataclass
@@ -68,6 +83,8 @@ class BeatDel:
     t_end: Optional[int] = None      # global T end for QT (tangent method)
     early_slope_ratio: Optional[float] = None
     vmax: float = 0.0
+    pre_on: int = 0                  # preliminary (core+skirt) global QRS borders: rhythm code is tuned on these
+    pre_off: int = 0
 
 
 def _scan(v, im, thr, gap, lo, hi):
@@ -304,17 +321,16 @@ def detect_u(y, fs, t: WaveSeg, hi, noise):
     return WaveSeg("U", on, k, off, amp, "U")
 
 
-def detect_p(y, fs, lo, hi, noise):
-    """Most prominent P-like deflection in [lo, hi]. y baseline-subtracted 40 Hz signal."""
+def detect_p(y, fs, lo, hi, noise, prom=None, near=None):
+    """Most prominent P-like deflection in [lo, hi]. y baseline-subtracted 40 Hz signal.
+    prom: override of the prominence threshold; near=(peak_sample, tol_samples): accept only a peak close to it."""
     lo = max(lo, 1)
     hi = min(hi, len(y) - 2)
     if hi - lo < int(0.06 * fs):
         return None
     ys = _smooth(y, fs, 12)
     seg = ys[lo:hi + 1]
-    # linear detrend over window borders removes residual T-tail slope
-    seg = seg - np.linspace(seg[:3].mean(), seg[-3:].mean(), len(seg)) * 0.0
-    prom = max(P_PROM, P_NK * noise)
+    prom = max(P_PROM, P_NK * noise) if prom is None else prom
     pk_p, pr_p = find_peaks(seg, prominence=prom)
     pk_n, pr_n = find_peaks(-seg, prominence=prom)
     cands = [(pr_p["prominences"][i], lo + pk_p[i]) for i in range(len(pk_p))] + \
@@ -324,6 +340,8 @@ def detect_p(y, fs, lo, hi, noise):
     # candidates must be a "bump" of plausible width; prefer largest prominence, nearest QRS on ties
     cands.sort(key=lambda c: (-round(c[0], 3), -c[1]))
     for pr_, pk in cands:
+        if near is not None and abs(pk - near[0]) > near[1]:
+            continue
         amp = float(ys[pk])
         # local reference (flat part of the window) so that residual offsets do not stretch the borders
         # robust isoelectric reference: median of the window away from the candidate bump
@@ -369,28 +387,67 @@ def detect_p(y, fs, lo, hi, noise):
     return None
 
 
-def delineate_beat(seg_amp, seg_del, fs, a, leads, noise, rr_next_ms, rr_prev_ms, detect_p_waves=True):
+def _min_var_window(y, lo, hi, fs, min_ms=40, max_ms=60):
+    """Median of the lowest-variance window (40-60 ms) inside y[lo:hi]; None if the region is too short."""
+    lo = max(0, lo)
+    hi = min(len(y), hi)
+    wmin = max(3, int(round(min_ms * fs / 1000)))
+    if hi - lo < wmin:
+        return None
+    w = min(hi - lo, int(round(max_ms * fs / 1000)))
+    best, bv = None, None
+    step = max(1, int(round(fs / 1000)))
+    for s in range(lo, hi - w + 1, step):
+        seg = y[s:s + w]
+        v = float(np.var(seg))
+        if bv is None or v < bv:
+            bv, best = v, float(np.median(seg))
+    return best
+
+
+def pr_baseline(y, fs, on, p_on, p_off, tp_lo):
+    """ST reference: lowest-variance 40-60 ms window of the PR segment (P end -> QRS onset); fallback TP segment
+    of the previous beat (tp_lo -> P onset / QRS onset). None when neither region fits a window."""
+    guard = max(1, int(round(0.004 * fs)))
+    if p_off is not None:
+        b = _min_var_window(y, p_off + guard, on - guard, fs)
+        if b is not None:
+            return b
+    tp_hi = (p_on if p_on is not None else on - int(0.2 * fs)) - guard
+    return _min_var_window(y, tp_lo, tp_hi, fs, min_ms=30)
+
+
+def delineate_beat(seg_amp, seg_del, fs, a, leads, noise, rr_next_ms, rr_prev_ms, detect_p_waves=True, p_prior=None):
     n = seg_amp.shape[1]
     on, off, v, vmax = global_qrs(seg_amp, fs, a)
     rr_loc = rr_next_ms or rr_prev_ms or 1000.0
-    bd = BeatDel(a=a, qrs_on=on, qrs_off=off, leads={}, vmax=vmax)
+    bd = BeatDel(a=a, qrs_on=on, qrs_off=off, leads={}, vmax=vmax, pre_on=on, pre_off=off)
     e = min(off, on + int(0.03 * fs))
     bd.early_slope_ratio = float(v[on:e + 1].max() / vmax) if vmax > 0 else None
     b0, b1 = max(0, on - int(0.024 * fs)), max(1, on - int(0.004 * fs))
     gap = max(3, int(0.012 * fs))
     t_hi = on + int(min(0.72 * rr_loc, 620) * fs / 1000)
+    lead_on, lead_off, g_ons, g_offs = [], [], [], []
     for li, lead in enumerate(leads):
         x = seg_amp[li]
         base = float(np.median(x[b0:b1])) if b1 > b0 else float(x[max(0, on - 2)])
         y = x[on:off + 1] - base
         ma = float(np.max(np.abs(y))) if len(y) else 0.0
-        d = np.gradient(x) * fs
+        d = np.gradient(uniform_filter1d(x, max(1, int(VEL_SMOOTH_MS * fs / 1000)))) * fs
         d = uniform_filter1d(np.abs(d), max(1, int(0.004 * fs)))
         lon, loff = on, off
         if ma >= 0.04:
             w = d[on:off + 1]
             im = on + int(np.argmax(w))
-            lon, loff = _scan(d, im, LEAD_THR * d[im], gap, on, off)
+            wlo = max(1, on - int(BORDER_EXT_MS * fs / 1000))
+            whi = min(n - 2, off + int(BORDER_EXT_OFF_MS * fs / 1000))
+            lon = _scan(d, im, LEAD_THR_ON * d[im], gap, wlo, whi)[0]
+            loff = _scan(d, im, LEAD_THR_OFF * d[im], gap, wlo, whi)[1]
+            g_on, g_off = _scan(d, im, GLOBAL_THR * d[im], gap, wlo, whi)
+            lead_on.append(lon)
+            lead_off.append(loff)
+            g_ons.append(g_on)
+            g_offs.append(g_off)
         waves, morph = qrs_components(y, on, off, fs) if ma >= 0.03 else ([], None)
         if waves:
             waves[0].onset = max(on, lon) if waves[0].onset <= lon + 2 else waves[0].onset
@@ -404,6 +461,19 @@ def delineate_beat(seg_amp, seg_del, fs, a, leads, noise, rr_next_ms, rr_prev_ms
         yd = seg_del[li] - base
         ld.t = detect_t(yd, fs, off, t_hi, noise[li], a)
         bd.leads[lead] = ld
+    ref_on = int(np.median(lead_on)) if lead_on else bd.qrs_on
+    ref_off = int(np.median(lead_off)) if lead_off else bd.qrs_off
+    if g_ons:
+        so, sf = sorted(g_ons), sorted(g_offs, reverse=True)
+        bd.qrs_on = so[min(GLOBAL_RANK, len(so) - 1)]
+        bd.qrs_off = sf[min(GLOBAL_RANK, len(sf) - 1)]
+    cl = int(LEAD_CLAMP_MS * fs / 1000)
+    for ld_ in bd.leads.values():
+        ld_.qrs_on = min(max(ld_.qrs_on, ref_on - cl), ref_on + cl)
+        ld_.qrs_off = min(max(ld_.qrs_off, ref_off - cl), ref_off + cl)
+        # a lead cannot start before / end after the (rank-robust) global borders
+        ld_.qrs_on = max(ld_.qrs_on, bd.qrs_on)
+        ld_.qrs_off = min(ld_.qrs_off, bd.qrs_off)
     # global T end (from leads with substantial T)
     tl = [(l, d_.t) for l, d_ in bd.leads.items() if d_.t is not None]
     if tl:
@@ -415,6 +485,7 @@ def delineate_beat(seg_amp, seg_del, fs, a, leads, noise, rr_next_ms, rr_prev_ms
             offs = [o for o in offs if o <= med + T_OUT_MS * fs / 1000] or offs
         # global T end (QT): latest tangent-method end over the leads with a T wave (LUDB/clinical convention)
         bd.t_end = int(round(float(np.quantile(offs, T_Q)))) if T_Q < 1 else offs[-1]
+        bd.t_end += int(round(T_END_SHIFT_MS * fs / 1000))   # tangent end is ~14 ms earlier than the cardiologist QT end (LUDB dev)
         # t_off keeps the conservative threshold-based end of the dominant T waves (used by the rhythm
         # code to keep P-wave searches out of the T wave)
         dom = [t for _, t in tl if abs(t.amp) >= 0.6 * mx]
@@ -430,11 +501,19 @@ def delineate_beat(seg_amp, seg_del, fs, a, leads, noise, rr_next_ms, rr_prev_ms
             prev_t = t_ref - int(rr_prev_ms * fs / 1000) if rr_prev_ms else 0
             plo = max(0, prev_t + int(0.02 * fs), on - int(0.5 * fs))
             ld.p = detect_p(yd, fs, plo, on - int(0.01 * fs), ld.noise)
+            if ld.p is None and p_prior is not None:
+                # P not found by itself: look for a weaker bump where the median beat (all leads) puts the P
+                ld.p = detect_p(yd, fs, plo, on - int(0.01 * fs), ld.noise, prom=max(P_PROM_PRIOR, P_NK_PRIOR * ld.noise),
+                                near=(on + p_prior, int(P_PRIOR_TOL_MS * fs / 1000)))
+        p_on_l = ld.p.onset if ld.p is not None else None
+        p_off_l = ld.p.offset if ld.p is not None else None
+        ld.st_base = pr_baseline(seg_del[li], fs, on, p_on_l, p_off_l, plo)
     pl = [(l, d_.p) for l, d_ in bd.leads.items() if d_.p is not None]
     if pl:
         mx = max(abs(p.amp) for _, p in pl)
         sig = [p for _, p in pl if abs(p.amp) >= P_SIG * mx and abs(p.amp) >= 0.03]
         if sig:
-            bd.p_on = min(p.onset for p in sig)
+            ons = sorted(p.onset for p in sig)
+            bd.p_on = ons[min(P_ON_RANK, len(ons) - 1)] if P_ON_RANK >= 0 else int(np.median(ons))
             bd.p_off = max(p.offset for p in sig)
     return bd

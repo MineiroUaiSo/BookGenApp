@@ -70,6 +70,13 @@ def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     return max(0.0, c - h), min(1.0, c + h)
 
 
+def _boot_ci(k: int, n: int) -> tuple[float, float]:
+    """95% bootstrap CI (2000 resamples, fixed seed) of a proportion k/n; shared implementation in bench.report."""
+    from bench.report import bootstrap_prop_ci
+    _, lo, hi = bootstrap_prop_ci(k, n)
+    return lo, hi
+
+
 def auc_score(y: np.ndarray, s: np.ndarray) -> float:
     y = np.asarray(y).astype(bool)
     s = np.asarray(s, dtype=float)
@@ -89,22 +96,15 @@ def auc_score(y: np.ndarray, s: np.ndarray) -> float:
     return float((ranks[y].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
 
 
-def auc_ci(y, s, n_boot: int = 500, seed: int = 0) -> tuple[float, float, float]:
+def auc_ci(y, s, n_boot: int = 2000, seed: int = 20261124) -> tuple[float, float, float]:
     y = np.asarray(y).astype(bool)
     s = np.asarray(s, dtype=float)
     a = auc_score(y, s)
     if math.isnan(a):
         return a, a, a
-    rng = np.random.default_rng(seed)
-    vals = []
-    for _ in range(n_boot):
-        idx = rng.integers(0, len(y), len(y))
-        v = auc_score(y[idx], s[idx])
-        if not math.isnan(v):
-            vals.append(v)
-    if not vals:
-        return a, float("nan"), float("nan")
-    return a, float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
+    from bench.report import bootstrap_ci  # shared bootstrap (2000 resamples, fixed seed, study-level)
+    _, lo, hi = bootstrap_ci(auc_score, y, s, n_boot=n_boot, seed=seed)
+    return a, lo, hi
 
 
 def binary_stats(y: list[bool], p: list[bool]) -> dict:
@@ -128,6 +128,9 @@ def norm_struct(name: str) -> Optional[str]:
            "right" if ("right" in toks or "r" in toks or "dir" in toks) else None
     if "cardiomediastin" in n or "diaphragm" in n or n.startswith("ribs"):
         return None  # no like-for-like structure in our output (merged/other definition)
+    if "image" in toks and side:
+        # image-side names (e.g. Shenzhen 'lung_image_left'): standard display has patient RIGHT on image LEFT
+        side = "right" if side == "left" else "left"
     if "sternum" in n:
         return "sternum"
     if "heart" in n or "cardiac" in n:
@@ -388,10 +391,17 @@ def run_seg(task: dict) -> dict:
             pred["lungs"] = pred.get("left_lung", np.zeros(shape, bool)) | pred.get("right_lung", np.zeros(shape, bool))
         if "lungs" not in gts and "left_lung" in gts and "right_lung" in gts:
             gts["lungs"] = gts["left_lung"] | gts["right_lung"]
+        if "lungs" not in pred and "lung_field" in pred:
+            pred["lungs"] = pred["lung_field"]
+        from app.rx.analyze import supported_structures
+        supported = supported_structures(task["mode"], "lateral" if gv == "lateral" else "frontal")
         res = {}
         for k, g in gts.items():
             p = pred.get(k)
-            if p is None:
+            if p is None and k not in supported:
+                # pipeline cannot segment this structure (e.g. sternum with PSPNet): not scored, not a Dice 0
+                res[k] = {"dice": None, "iou": None, "missing": False, "unsupported": True}
+            elif p is None:
                 res[k] = {"dice": 0.0, "iou": 0.0, "missing": True}
             else:
                 d, i = dice_iou(p, g)
@@ -604,9 +614,8 @@ def _mean_ci(vals: list[float]) -> tuple[float, float, float]:
     m = float(a.mean())
     if len(a) < 2:
         return m, m, m
-    rng = np.random.default_rng(0)
-    bs = [rng.choice(a, len(a)).mean() for _ in range(300)]
-    return m, float(np.percentile(bs, 2.5)), float(np.percentile(bs, 97.5))
+    from bench.report import bootstrap_mean_ci  # shared bootstrap (2000 resamples, fixed seed)
+    return bootstrap_mean_ci(a)
 
 
 def seg_tables(rows: list[dict]) -> tuple[str, dict, list]:
@@ -628,7 +637,11 @@ def seg_tables(rows: list[dict]) -> tuple[str, dict, list]:
         for st in structs:
             row = [st]
             for mode in ("model", "heur"):
-                items = by.get((src, st, mode), [])
+                all_items = by.get((src, st, mode), [])
+                items = [(i_, m_) for i_, m_ in all_items if not m_.get("unsupported")]
+                if all_items and not items:
+                    row += ["não suportado", "-", "-", f"{len(all_items)}"]
+                    continue
                 if not items:
                     row += ["-", "-", "-", "-"]
                     continue
@@ -689,7 +702,7 @@ def _timing(rows: list[dict], label: str) -> list:
 
 
 def iu_eval(rows: list[dict]) -> tuple[str, dict, list]:
-    from bench.report import table
+    from bench.report import bootstrap_binary_ci, bootstrap_prop_ci, fmt_ci, table
     head: dict = {}
     sec = []
     ok = [r for r in rows if r.get("ok")]
@@ -706,17 +719,17 @@ def iu_eval(rows: list[dict]) -> tuple[str, dict, list]:
             cm[(g, p)] += 1
         n = len(imgs)
         k = cm[("frontal", "frontal")] + cm[("lateral", "lateral")]
-        lo, hi = wilson(k, n)
+        lo, hi = _boot_ci(k, n)
         head[("iu_view", f"{mode}, GT {vsrc_f}")] = (k / n, lo, hi, n)
         wrong = [(sid, i["id"], i["gt_view"], i["auto_view"]) for sid, i in imgs
                  if view_class(i["gt_view"]) != ("frontal" if i["auto_view"] in ("PA", "AP") else "lateral" if i["auto_view"] == "LATERAL" else "other")]
-        sec.append(f"**{mode}, GT view_source={vsrc_f}**: acurácia frontal/perfil {k}/{n} = {k / n:.3f} (IC95% {lo:.3f}–{hi:.3f}). Matriz (verdade→previsto): "
+        sec.append(f"**{mode}, GT view_source={vsrc_f}**: acurácia frontal/perfil {k}/{n} = {k / n:.3f} (IC95% bootstrap {fmt_ci(k / n, *bootstrap_prop_ci(k, n)[1:])}). Matriz (verdade→previsto): "
                    + ", ".join(f"{g}→{p}: {c}" for (g, p), c in sorted(cm.items()))
                    + (". Erros: " + ", ".join(f"`{w[1]}` (GT {w[2]}, previsto {w[3]})" for w in wrong[:8]) if wrong else ""))
         pa_ap = Counter(i["auto_view"] for _, i in imgs if view_class(i["gt_view"]) == "frontal")
         reg = Counter(i["auto_region"] for _, i in imgs)
         sec.append(f"  Região detectada sem tags ({vsrc_f}): " + ", ".join(f"{a}={b}" for a, b in sorted(reg.items())))
-        head[("iu_region_chest", f"GT {vsrc_f}")] = (reg["chest"] / n, *wilson(reg["chest"], n), n)
+        head[("iu_region_chest", f"GT {vsrc_f}")] = (reg["chest"] / n, *_boot_ci(reg["chest"], n), n)
         sec.append(f"  Distribuição PA/AP previstas nos frontais ({mode}/{vsrc_f}): " + ", ".join(f"{a}={b}" for a, b in sorted(pa_ap.items())))
     view_txt = "\n\n".join(sec)
 
@@ -773,18 +786,19 @@ def iu_eval(rows: list[dict]) -> tuple[str, dict, list]:
                     continue
                 p = [bool(bfn(r)) for r in rs]
                 st = binary_stats(y, p)
-                cell = lambda kn: (f"{kn[0] / kn[1]:.2f} [{wilson(*kn)[0]:.2f}, {wilson(*kn)[1]:.2f}]" if kn[1] else "-")
+                bs = bootstrap_binary_ci(st["tp"], st["fp"], st["fn"], st["tn"])  # study-level bootstrap, 2000 resamples
+                cell = lambda key: fmt_ci(*bs[key])
                 auc_txt = "-"
-                if sfn is not None:
+                if sfn is not None:  # (AUC cell: bootstrap too)
                     sc = [sfn(r) for r in rs]
                     sel = [j for j, v in enumerate(sc) if v is not None]
                     if sel:
                         a, lo, hi = auc_ci([y[j] for j in sel], [sc[j] for j in sel])
-                        auc_txt = f"{a:.3f} [{lo:.3f}, {hi:.3f}]"
+                        auc_txt = fmt_ci(a, lo, hi, nd=3, percent=False)
                         head[("iu_auc", tgt, name, mode)] = (a, lo, hi, len(sel), sum(y[j] for j in sel))
                 head[("iu_find", tgt, name, mode)] = (st["sens"], st["spec"], st["ppv"], st["n"], sum(y))
-                trs.append([tgt, name, mode, st["n"], f"{sum(y)} ({100 * sum(y) / len(y):.0f}%)", cell(st["sens"]), cell(st["spec"]),
-                            cell(st["ppv"]), auc_txt])
+                trs.append([tgt, name, mode, st["n"], f"{sum(y)} ({100 * sum(y) / len(y):.0f}%)", cell("sens"), cell("spec"),
+                            cell("ppv"), auc_txt])
     find_txt = table(trs, ["alvo", "preditor", "caminho", "N estudos", "positivos GT", "sensibilidade [IC95%]",
                            "especificidade [IC95%]", "VPP [IC95%]", "AUC [IC95%]"]) if trs else "_Sem estudos IU com rótulos de laudo._"
 
@@ -796,11 +810,11 @@ def iu_eval(rows: list[dict]) -> tuple[str, dict, list]:
         if not rr:
             continue
         k = sum(1 for x in rr if x[2].get("ok"))
-        lo, hi = wilson(k, len(rr))
+        lo, hi = _boot_ci(k, len(rr))
         ts = [x[2]["t"] for x in rr if x[2].get("ok")]
         head[("recon", mode)] = (k / len(rr), lo, hi, len(rr))
         fails = [f"`{x[0]}` ({x[2].get('error', 'vazio')[:60]})" for x in rr if not x[2].get("ok")][:6]
-        rtxt.append(f"**{mode}**: sucesso {k}/{len(rr)} = {k / len(rr):.3f} (IC95% {lo:.3f}–{hi:.3f}); tempo médio {np.mean(ts) if ts else float('nan'):.1f} s, "
+        rtxt.append(f"**{mode}**: sucesso {k}/{len(rr)} = {fmt_ci(*bootstrap_prop_ci(k, len(rr)))} (IC95% bootstrap); tempo médio {np.mean(ts) if ts else float('nan'):.1f} s, "
                     f"p95 {np.percentile(ts, 95) if ts else float('nan'):.1f} s; malhas média {np.mean([x[2].get('n_meshes', 0) for x in rr if x[2].get('ok')] or [0]):.1f}."
                     + (" Falhas: " + ", ".join(fails) if fails else ""))
     # timing rows
@@ -815,6 +829,21 @@ def iu_eval(rows: list[dict]) -> tuple[str, dict, list]:
     n_err = sum(1 for r in rows if not r.get("ok")) + sum(1 for r in ok for i in r["images"] if "error" in i)
     return (f"### Classificação de incidência (frontal vs perfil)\n\n{view_txt or '_sem dados_'}\n\n### Achados vs rótulos do laudo\n\n{find_txt}\n\n"
             f"### Reconstrução 3D (pares frontal+perfil)\n\n" + ("\n\n".join(rtxt) or "_sem pares_")), head, tm, n_err
+
+
+def _findings_note(head: dict) -> str:
+    """Findings bullet built only from measured IU numbers (nothing is asserted without data)."""
+    parts = []
+    for key, v in sorted(head.items(), key=lambda x: str(x)):
+        if key[0] == "iu_auc" and key[3] == "model":
+            parts.append(f"AUC {key[1]} = {v[0]:.2f} [{v[1]:.2f}, {v[2]:.2f}] (n={v[3]}, pos={v[4]})")
+        elif key[0] == "iu_find" and key[3] == "model":
+            sens, spec = v[0], v[1]
+            if sens[1] and spec[1]:
+                parts.append(f"{key[2]}: sens {sens[0]}/{sens[1]}, espec {spec[0]}/{spec[1]}")
+    if not parts:
+        return "- **Achados**: sem resultados IU medidos neste cache (ver seção IU X-ray quando houver)."
+    return "- **Achados (IU, medido; ver tabela IU)**: " + "; ".join(parts) + "."
 
 
 def cap_eval(rows: list[dict]) -> tuple[str, dict]:
@@ -837,13 +866,14 @@ def cap_eval(rows: list[dict]) -> tuple[str, dict]:
                 return "frontal" if r["view"] in ("PA", "AP") else "lateral" if r["view"] == "LATERAL" else "other"
             v_ok = [r for r in hv if vpred(r) == r["hints"]["view"]]
             fr = len(fail) / len(rs)
-            lo, hi = wilson(len(fail), len(rs))
+            lo, hi = _boot_ci(len(fail), len(rs))
             head[("cap_fail", src, mode)] = (fr, lo, hi, len(rs))
             if hk:
-                head[("cap_region", src, mode)] = (len(reg_ok) / len(hk), *wilson(len(reg_ok), len(hk)), len(hk))
+                head[("cap_region", src, mode)] = (len(reg_ok) / len(hk), *_boot_ci(len(reg_ok), len(hk)), len(hk))
             if hv:
-                head[("cap_view", src, mode)] = (len(v_ok) / len(hv), *wilson(len(v_ok), len(hv)), len(hv))
-            c = lambda a, b: f"{a}/{b} = {a / b:.2f} [{wilson(a, b)[0]:.2f}, {wilson(a, b)[1]:.2f}]" if b else "-"
+                head[("cap_view", src, mode)] = (len(v_ok) / len(hv), *_boot_ci(len(v_ok), len(hv)), len(hv))
+            from bench.report import bootstrap_prop_ci, fmt_ci
+            c = lambda a, b: f"{a}/{b} = {fmt_ci(*bootstrap_prop_ci(a, b))}" if b else "-"
             trs.append([src, mode, len(rs), f"{len(fail)} ({fr:.1%})", f"{len(nochest_seg)}", c(len(reg_ok), len(hk)), c(len(v_ok), len(hv))])
             miss = [f"`{r['id']}` (legenda: {r['hints']['region']}, previsto: {r['region']})" for r in hk if r not in reg_ok][:6]
             mv = [f"`{r['id']}` (legenda: {r['hints']['view']}, previsto: {r['view']})" for r in hv if r not in v_ok][:6]
@@ -911,8 +941,8 @@ def build_report(path: Optional[Path] = None) -> Path:
             ch_ = sum(r["auto_region"] == "chest" for r in rs)
             fr_ = sum(r["auto_region"] == "chest" and r["auto_view"] in ("PA", "AP", "LATERAL") for r in rs)
             gtl = [r for r in rs if view_class(r.get("view")) == "lateral"]
-            det.append([src, len(rs), f"{ch_}/{len(rs)} = {ch_ / len(rs):.3f} [{wilson(ch_, len(rs))[0]:.3f}, {wilson(ch_, len(rs))[1]:.3f}]", f"{fr_}/{len(rs)}"])
-            headline.append([f"Região=tórax sem tags ({src})", "fração [IC95%]", len(rs), f"{ch_ / len(rs):.3f} [{wilson(ch_, len(rs))[0]:.3f}, {wilson(ch_, len(rs))[1]:.3f}]"])
+            det.append([src, len(rs), f"{ch_}/{len(rs)} = {ch_ / len(rs):.3f} [{_boot_ci(ch_, len(rs))[0]:.3f}, {_boot_ci(ch_, len(rs))[1]:.3f}]", f"{fr_}/{len(rs)}"])
+            headline.append([f"Região=tórax sem tags ({src})", "fração [IC95%]", len(rs), f"{ch_ / len(rs):.3f} [{_boot_ci(ch_, len(rs))[0]:.3f}, {_boot_ci(ch_, len(rs))[1]:.3f}]"])
         if det:
             sections.append(("Detecção de região sem tags (imagens de tórax)", table(det, ["fonte", "N", "região=tórax [IC95%]", "tórax com incidência reconhecida"])))
         ct, ch = ctr_section(seg)
@@ -923,8 +953,10 @@ def build_report(path: Optional[Path] = None) -> Path:
         if errs:
             sections.append(("Falhas de segmentação", f"{len(errs)} falhas; exemplos: " + "; ".join(f"`{r['source']}/{r['id']}` {r['error'][:80]}" for r in errs[:8])))
     iu_tm, cap_tm = [], []
+    iu_head: dict = {}
     if iu:
         t, h, tm, nerr = iu_eval(iu)
+        iu_head = h
         sections.append(("IU X-ray", t))
         iu_tm = tm
         for (k, *rest), v in sorted(h.items(), key=lambda x: str(x)):
@@ -949,12 +981,13 @@ def build_report(path: Optional[Path] = None) -> Path:
     tm = _timing(seg, "máscaras analyze_image") + iu_tm + cap_tm
     if tm:
         sections.append(("Tempos (s, 1 thread por worker)", table(tm, ["etapa", "caminho", "N", "média", "mediana", "p95"])))
+    findings_note = _findings_note(iu_head)
     sections.append(("Modos de falha observados (ver tabelas e ids acima)", "\n".join([
         "- **Sem tags DICOM, o tórax frequentemente não é reconhecido** (região estimada como abdome/outra em imagens PNG/JPG de tórax): sem a região correta não há segmentação nem achados. Ver 'Detecção de região sem tags'.",
         "- **Caminho heurístico**: não encontra o par de campos pulmonares na maioria das imagens reais (sem máscara em > 70% mesmo com região informada); quando segmenta, ICT com erro grande. Está ajustado a fantomas sintéticos.",
         "- **Caminho com modelo (PSPNet ChestX-Det)**: pulmões/coração bons (Dice ~0,86/0,9 em JSRT/Montgomery); clavículas fracas (~0,6); pulmão esquerdo menor que o direito (retrocardíaco); casos de zero em imagens atípicas (ex.: `MCUCXR_0060_0`).",
         "- **Perfil**: heurística de perfil segmenta pouco (coração/coluna/traqueia ausentes em ~metade); impacta a reconstrução 3D (falha 'Incidência lateral sem máscaras').",
-        "- **Achados**: regra de ICT>0,5 tem alta especificidade mas baixa sensibilidade em IU; modelos DenseNet com escore >= 0,65 quase nunca disparam (sensibilidade baixa) embora a AUC seja alta (>0,89); regras de seio costofrênico não detectaram derrames.",
+        findings_note,
     ])))
     sections.append(("Ressalvas", "\n".join(f"- {c}" for c in caveats)))
     if headline:
@@ -966,10 +999,45 @@ def build_report(path: Optional[Path] = None) -> Path:
     return write_markdown(path, "Benchmark RX (MedLens)", sections)
 
 
+# ================================================================ smoke: real DICOM examples
+def run_smoke(modes: list[str], out: Optional[Path] = None) -> int:
+    """Per-file region / view / polarity / segmentation of real DICOMs in $MEDLENS_DICOM_EXAMPLES
+    (default ~/Downloads/dicom-exemplos, torax/ + abdome/). Not part of the rx.md report."""
+    import glob
+    if str(BACKEND) not in sys.path:
+        sys.path.insert(0, str(BACKEND))
+    from app.dicom.render import load_dicom, render_to_uint8
+    root = Path(os.environ.get("MEDLENS_DICOM_EXAMPLES", str(Path.home() / "Downloads" / "dicom-exemplos")))
+    files = sorted(glob.glob(str(root / "*" / "*" / "*.dcm")))
+    if not files:
+        print(f"nenhum DICOM em {root} (defina MEDLENS_DICOM_EXAMPLES)")
+        return 1
+    lines = ["| arquivo | polaridade | modo | região | incidência | segmentação | ICT | s |", "|---|---|---|---|---|---|---|---|"]
+    for f in files:
+        name = "/".join(Path(f).parts[-3:-1])
+        ds = load_dicom(f)
+        pol = str(ds.get("PhotometricInterpretation", "?"))
+        try:
+            img = render_to_uint8(ds)
+        except RuntimeError as e:
+            lines.append(f"| {name} | {pol} | - | - | - | {str(e)[:60]} | - | - |")
+            continue
+        for mode in modes:
+            a, dt = _analyze(img, name, mode, ds)
+            ict = _meas(a, "cardiothoracic_ratio")
+            lines.append(f"| {name} | {pol} | {mode} | {a.region.value} | {a.view.value} | "
+                         f"{a.quality.get('segmentação', '')[:45]} | {'-' if ict is None else ict} | {dt:.1f} |")
+    text = "\n".join(lines)
+    print(text)
+    if out:
+        out.write_text(text + "\n")
+    return 0
+
+
 # ======================================================================================= CLI
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="bench.rx_bench")
-    ap.add_argument("--source", choices=list(SOURCE_ARG), default="all")
+    ap.add_argument("--source", choices=list(SOURCE_ARG) + ["dicom-exemplos"], default="all")
     ap.add_argument("--limit", type=int, default=None, help="max items (seg/cap) or studies (iu) per source")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 0))
     ap.add_argument("--models", choices=["on", "off", "both"], default="both")
@@ -978,6 +1046,8 @@ def main(argv=None) -> int:
     ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args(argv)
     modes = ["model", "heur"] if a.models == "both" else [MODES[a.models]]
+    if a.source == "dicom-exemplos":
+        return run_smoke(modes, a.out)
     if not a.report_only:
         for kind in SOURCE_ARG[a.source]:
             run_kind(kind, modes, a.limit, a.workers, a.max_side)

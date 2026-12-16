@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import type { RXAnalysis, RXImageAnalysis, RXView } from "../../types/api";
+import type { BodyRegion, RXAnalysis, RXImageAnalysis, RXView } from "../../types/api";
+import ReliabilityAlert, { isLowReliability } from "../../components/ReliabilityAlert";
 import Legend from "./Legend";
 import ViewerPane from "./ViewerPane";
 
@@ -10,9 +11,38 @@ export function imageLabel(img: RXImageAnalysis, idx: number): string {
   return img.view === "OTHER" ? `${base} ${idx + 1}` : base;
 }
 
-interface Props { analysis: RXAnalysis; apiBase: string; dicom?: boolean }
+const REGION_OPTIONS: [BodyRegion, string][] = [
+  ["chest", "Tórax"], ["abdomen", "Abdome"], ["pelvis", "Pelve"], ["spine", "Coluna"], ["extremity", "Extremidade"],
+  ["skull", "Crânio"], ["other", "Outra"],
+];
 
-export default function RXViewer({ analysis, apiBase, dicom = false }: Props) {
+interface Props {
+  analysis: RXAnalysis; apiBase: string; dicom?: boolean;
+  /** re-runs the analysis with the region chosen by the human (used when the DICOM tag and image disagree) */
+  onRegionConfirm?: (instanceId: string, region: BodyRegion) => void;
+}
+
+function RegionNotice({ img, onConfirm }: { img: RXImageAnalysis; onConfirm?: Props["onRegionConfirm"] }) {
+  const [sel, setSel] = useState<BodyRegion>(img.region);
+  if (!img.region_uncertain && !img.region_conflict) return null;
+  return (
+    <div className="error" role="alert" style={{ margin: ".5rem 0" }}>
+      {img.region_uncertain
+        ? "Região incerta: a tag DICOM e a imagem divergem. Achados suspensos até você confirmar a região."
+        : `Atenção: a tag DICOM diz ${img.tag_region ?? "?"}, mas a imagem parece ${img.region}. Região corrigida pela imagem.`}
+      {onConfirm && (
+        <label style={{ marginLeft: ".5rem" }}>Região do exame{" "}
+          <select value={sel} onChange={(e) => setSel(e.target.value as BodyRegion)} aria-label="Região do exame">
+            {REGION_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          </select>{" "}
+          <button className="btn small" onClick={() => onConfirm(img.instance_id, sel)}>Reanalisar</button>
+        </label>
+      )}
+    </div>
+  );
+}
+
+export default function RXViewer({ analysis, apiBase, dicom = false, onRegionConfirm }: Props) {
   const images = analysis.images;
   const [tab, setTab] = useState<string>(images[0]?.instance_id ?? "");
   const [hidden, setHidden] = useState<Set<string>>(new Set());
@@ -107,8 +137,14 @@ export default function RXViewer({ analysis, apiBase, dicom = false }: Props) {
       {shown.map((img) => (
         <div key={img.instance_id}>
           <h3 style={{ marginTop: "1rem" }}>Medidas — {imageLabel(img, images.indexOf(img))}</h3>
+          <RegionNotice img={img} onConfirm={onRegionConfirm} />
+          <ReliabilityAlert messages={[
+            ...(img.out_of_scope && img.scope_reason ? [`Fora de escopo: ${img.scope_reason}`] : []),
+            ...Object.entries(img.quality).filter(([k, v]) => k !== "escopo" && k !== "região" && isLowReliability(`${k}: ${v}`))
+              .map(([k, v]) => `${k}: ${v}`),
+          ]} />
           {Object.keys(img.quality).length > 0 && (
-            <p>{Object.entries(img.quality).map(([k, v]) => (
+            <p>{Object.entries(img.quality).filter(([k, v]) => k === "escopo" || k === "região" || !isLowReliability(`${k}: ${v}`)).map(([k, v]) => (
               <span key={k} className="badge" style={{ marginRight: 4 }} title={k}>{k}: {v}</span>
             ))}</p>
           )}
@@ -132,9 +168,7 @@ export default function RXViewer({ analysis, apiBase, dicom = false }: Props) {
           ) : <p className="hint">Sem medidas para esta imagem.</p>}
         </div>
       ))}
-      {analysis.warnings.length > 0 && (
-        <ul className="hint">{analysis.warnings.map((w, i) => <li key={i}>{w}</li>)}</ul>
-      )}
+      <ReliabilityAlert title="Avisos da análise" messages={analysis.warnings} />
     </section>
   );
 }

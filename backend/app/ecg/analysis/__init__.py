@@ -23,9 +23,12 @@ from ..conduction import conduction_timeline
 from .delineate import delineate_beat
 from .leads import ALL_LEADS, derive_missing, normalize
 from .measure import MEDIAN_PRE_MS, build_median, measure_median
+from .ectopy import beat_correlations, ectopic_beats, rr_irregularity_excl
+from .pacing import (RELAXED, STRICT, blank_spikes, classify_pacing, detect_spikes, is_paced_timing,
+                     spike_timing)
 from .preprocess import noise_sigma, preprocess
-from .rhythm import av_analysis, detect_p_series, ectopy_pattern, flutter_features, rr_irregularity, rr_stats
-from .rpeaks import detect_r_peaks
+from .rhythm import atrial_grid, av_analysis, detect_p_series, detect_p_series_resid, ectopy_pattern, flutter_features, rr_alternation, flutter_multilead, rr_irregularity, rr_stats
+from .rpeaks import detect_r_peaks_ex
 from .rules import build_findings, classify_rhythm
 
 _KIND = {"P": WaveKind.P, "Q": WaveKind.Q, "R": WaveKind.R, "S": WaveKind.S, "R'": WaveKind.R_PRIME,
@@ -105,6 +108,22 @@ def _minimal(signal, study_id, warnings):
                        warnings=warnings)
 
 
+def _rhythm_only(signal, study_id, warnings, pk_ms, rr, cv, rmssd, rr_mean):
+    """Abstention for photos whose printed grid is irregular after rectification (distorted / low quality):
+    amplitudes, intervals and ST cannot be trusted, so only heart rate and a coarse regularity label are given."""
+    from app.ecg.analysis.rules import AF_CV, AF_RMSSD
+    warnings = warnings + ["Foto com grade irregular ou distorcida: escala de tempo e amplitude não confiáveis. "
+                           "Informados apenas frequência cardíaca e regularidade do ritmo; amplitudes, intervalos "
+                           "(PR/QRS/QT) e ST não foram medidos. Refaça a foto com a folha plana e de frente."]
+    irregular = cv >= AF_CV and rmssd >= AF_RMSSD
+    gm = GlobalMeasurements(
+        heart_rate_bpm=round(60000.0 / rr_mean, 1) if rr_mean else None, rr_mean_ms=round(float(rr_mean), 1),
+        rr_sd_ms=round(float(rr.std()), 1) if len(rr) else None,
+        rhythm="Ritmo irregular (avaliar no ECG original)" if irregular else "Ritmo regular (só frequência avaliada)")
+    return ECGAnalysis(study_id=study_id, signal=signal, r_peaks_ms=[round(float(x), 2) for x in pk_ms],
+                       global_measurements=gm, warnings=warnings)
+
+
 def analyze_signal(signal: ECGSignal, study_id: str, age: float | None = None,
                    sex: str | None = None) -> ECGAnalysis:
     """age (years) and sex ('M'/'F') are optional; when given, voltage criteria use age/sex-aware limits."""
@@ -127,22 +146,51 @@ def analyze_signal(signal: ECGSignal, study_id: str, age: float | None = None,
     for l, q in (signal.quality or {}).items():
         if q < 0.5:
             warnings.append(f"Qualidade do sinal baixa na derivação {l} ({q:.2f}).")
+    spikes = detect_spikes(X, fs, **STRICT) if valid is None else None   # RAW signal, before the 150 Hz low-pass
     amp, dlt, info = preprocess(X, fs)
     if info["mains"]:
         warnings.append(f"Interferência de rede {info['mains']:.0f} Hz detectada e filtrada.")
     noise = noise_sigma(amp)
-    peaks, ref = detect_r_peaks(amp, fs)
+    peaks, ref, rp_unreliable = detect_r_peaks_ex(amp, fs)
     if len(peaks) < 2:
         return _minimal(signal, study_id, warnings + ["Menos de 2 complexos QRS detectados; análise não realizada."])
+    pace_info = None
+    if spikes is not None:
+        for relaxed in (False, True):
+            sp_ = detect_spikes(X, fs, **RELAXED) if relaxed else spikes
+            tm = spike_timing(sp_["idx"], peaks, fs)
+            if is_paced_timing(tm, frac_min=0.6 if relaxed else 0.4, sd_max=15.0 if relaxed else 20.0):
+                pace_info = dict(spikes=sp_["idx"], timing=tm, relaxed=relaxed)
+                break
+        if pace_info is not None:   # blank the stimuli so the low-pass/delineation do not see a fake QRS onset
+            X = blank_spikes(X, pace_info["spikes"], fs)
+            amp, dlt, info = preprocess(X, fs)
+            noise = noise_sigma(amp)
+            peaks, ref, rp_unreliable = detect_r_peaks_ex(amp, fs)
+            if len(peaks) < 2:
+                return _minimal(signal, study_id, warnings + ["Menos de 2 complexos QRS detectados; análise não realizada."])
     if len(peaks) < 4:
         warnings.append("Poucos batimentos detectados (<4): análise de ritmo limitada.")
     pk_ms = peaks * 1000.0 / fs
     rr, cv, rmssd, rr_mean = rr_stats(pk_ms)
+    if (signal.calibration or {}).get("rhythm_only"):
+        return _rhythm_only(signal, study_id, warnings, pk_ms, rr, cv, rmssd, rr_mean)
     rr_sd = float(rr.std())
     rr_med = float(np.median(rr))
     sn = float(np.median(amp[ref, peaks])) / max(float(np.median(noise)), 1e-6)
     if np.median(noise) > 0.05 or sn < 8:
         warnings.append(f"Ruído elevado (sigma {np.median(noise)*1000:.0f} µV): delimitação das ondas pode ser imprecisa.")
+
+    # ---- median beat
+    med = build_median(amp, dlt, peaks, fs, rr_med) if valid is None else \
+        _segmented_median(amp, dlt, peaks, fs, rr_med, leads, valid, warnings)
+    if med is None:
+        return _minimal(signal, study_id, warnings + ["Não foi possível construir o batimento mediano."])
+    med_amp, med_dlt, a_idx, n_used = med
+    mbd = delineate_beat(med_amp, med_dlt, fs, a_idx, leads, noise, rr_med, rr_med)
+    # P position of the median beat (relative to its QRS onset): weak P waves of single beats are searched there
+    _pp = [d_.p.peak - mbd.qrs_on for d_ in mbd.leads.values() if d_.p is not None]
+    p_prior = int(np.median(_pp)) if len(_pp) >= 3 else None
 
     # ---- per-beat delineation
     bds, beat_info, all_waves = {}, [], []
@@ -157,7 +205,7 @@ def analyze_signal(signal: ECGSignal, study_id: str, age: float | None = None,
             continue
         try:
             bd = delineate_beat(amp[:, p - pre:p + post + 1], dlt[:, p - pre:p + post + 1], fs, pre, leads, noise,
-                                rn, rp)
+                                rn, rp, p_prior=p_prior)
         except Exception as e:  # pragma: no cover - defensive
             warnings.append(f"Falha ao delinear batimento {i}: {e}")
             beat_info.append({"qrs_on": p, "qrs_off": p, "t_off": None})
@@ -166,24 +214,22 @@ def analyze_signal(signal: ECGSignal, study_id: str, age: float | None = None,
         if valid is not None:  # segmented page (e.g. 3x4): keep only leads recorded during this beat
             ok = [l for l in leads if valid[l][p - pre:p + post + 1].all()]
             bw = _waves(bd, ok, fs, p - pre, i)
-            beat_info.append({"qrs_on": p - pre + bd.qrs_on, "qrs_off": p - pre + bd.qrs_off,
+            beat_info.append({"qrs_on": p - pre + bd.pre_on, "qrs_off": p - pre + bd.pre_off,
                               "t_off": (p - pre + bd.t_off) if bd.t_off is not None else None,
                               "p_on": (p - pre + bd.p_on) if bd.p_on is not None else None})
             all_waves += bw
             continue
-        beat_info.append({"qrs_on": p - pre + bd.qrs_on, "qrs_off": p - pre + bd.qrs_off,
+        beat_info.append({"qrs_on": p - pre + bd.pre_on, "qrs_off": p - pre + bd.pre_off,
                           "t_off": (p - pre + bd.t_off) if bd.t_off is not None else None,
                           "p_on": (p - pre + bd.p_on) if bd.p_on is not None else None})
         all_waves += _waves(bd, leads, fs, p - pre, i)
 
-    # ---- median beat
-    med = build_median(amp, dlt, peaks, fs, rr_med) if valid is None else \
-        _segmented_median(amp, dlt, peaks, fs, rr_med, leads, valid, warnings)
-    if med is None:
-        return _minimal(signal, study_id, warnings + ["Não foi possível construir o batimento mediano."])
-    med_amp, med_dlt, a_idx, n_used = med
-    mbd = delineate_beat(med_amp, med_dlt, fs, a_idx, leads, noise, rr_med, rr_med)
     lms, gm, extras = measure_median(mbd, med_amp, med_dlt, fs, leads, rr_mean, rr_sd)
+    if valid is not None:  # segmented pages: the union of per-lead borders is widened by the inter-lead timing jitter
+        q_ = [m.qrs_ms for m in lms if m.qrs_ms]
+        if len(q_) >= 6 and gm.qrs_ms and gm.qrs_ms > 1.25 * float(np.median(q_)):
+            gm.qrs_ms = float(np.median(q_))
+            warnings.append("QRS global estimado pela mediana das derivações (bordas combinadas alargadas pela digitalização por segmentos).")
     start = a_idx - int(round(MEDIAN_PRE_MS * fs / 1000))
     median_beats = {l: [round(float(v), 5) for v in med_amp[i, start:]] for i, l in enumerate(leads)}
     median_waves = _waves(mbd, leads, fs, -start, -1)
@@ -198,15 +244,35 @@ def analyze_signal(signal: ECGSignal, study_id: str, age: float | None = None,
     frac_p = float(np.mean([1.0 if b[0].p_on is not None else 0.0 for b in bds.values()])) if bds else 0.0
     li2 = leads.index(pl_)
     p_series = detect_p_series(dlt[li2], fs, beat_info, noise[li2])
-    av = av_analysis(p_series, [b["qrs_on"] * 1000.0 / fs for b in beat_info], fs)
+    p_alt = detect_p_series_resid(dlt[li2], fs, beat_info, noise[li2])
+    p_grid, grid_info = atrial_grid({l: dlt[i] for i, l in enumerate(leads)}, fs, beat_info)
+    av = av_analysis(p_series, [b["qrs_on"] * 1000.0 / fs for b in beat_info], fs, p_alt=p_alt,
+                     p_grid=p_grid, grid_info=grid_info)
+    ectopic = ectopic_beats(pk_ms, beat_correlations(amp, peaks, fs, ref))   # PVC/PAC: excluded from the AF test
+    irr = rr_irregularity_excl(pk_ms, ectopic) if ectopic.any() else rr_irregularity(pk_ms)
+    # PR of each beat (earliest P onset in any lead -> QRS onset) for the AV-block rule: consistent beats only
+    pr_beats = [(b['qrs_on'] - b['p_on']) * 1000.0 / fs for b in beat_info if b.get('p_on') is not None]
     ctx = dict(gm=gm, lm=L, bd=mbd, fs=fs, hr=gm.heart_rate_bpm, cv=cv, rmssd=rmssd, p_present=p_present,
-               sinus_p=sinus_p, frac_p=frac_p, av=av, age=age, sex=sex,
-               irr=rr_irregularity(pk_ms), ectopy=ectopy_pattern(pk_ms),
-               flutter=flutter_features(dlt[li2], fs, beat_info))
+               sinus_p=sinus_p, frac_p=frac_p, av=av, age=age, sex=sex, pr_beats=pr_beats,
+               irr=irr, ectopy=ectopy_pattern(pk_ms), n_ectopic=int(ectopic.sum()),
+               flutter=flutter_features(dlt[li2], fs, beat_info), paced=None,
+               flutter_f=flutter_multilead({l: dlt[i] for i, l in enumerate(leads)}, fs, beat_info),
+               rr_alt=rr_alternation(pk_ms), rpeaks_unreliable=bool(rp_unreliable),
+               source=getattr(signal.source, "value", signal.source), quality=dict(signal.quality or {}))
+    if pace_info is not None:
+        ptype = classify_pacing(pace_info["timing"], gm.qrs_ms, pace_info["spikes"], peaks, fs)
+        if ptype and (not pace_info["relaxed"] or (gm.qrs_ms or 0) >= 120.0):
+            ctx["paced"] = dict(type=ptype, n_spikes=pace_info["timing"]["n_spikes"],
+                                delay_ms=float(np.median(pace_info["timing"]["delays_ms"])),
+                                relaxed=pace_info["relaxed"])
     gm.rhythm, ctx["rhythm_kind"] = classify_rhythm(ctx)
     if ctx["rhythm_kind"] in ("af", "flutter"):
         gm.p_duration_ms = gm.pr_ms = gm.p_axis_deg = None
     findings = build_findings(ctx)
+    if ctx.get("st_q_skipped"):
+        warnings.append(f"ST/Q não avaliados em {', '.join(ctx['st_q_skipped'])} (ruído).")
+    from .. import plausibility
+    findings = plausibility.apply(signal, gm, lms, findings, warnings)  # K2/K3: withhold findings of suspect digitisations
     conduction = conduction_timeline(gm, median_waves, findings)
     if valid is not None:  # return leads on the common timeline so viewers can draw each segment in place
         signal = signal.model_copy(update={

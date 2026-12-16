@@ -69,22 +69,30 @@ def test_ctr_close_to_truth(heart_rx):
     assert len(ctr.drawing) == 2 and all(len(d) == 4 for d in ctr.drawing)
 
 
+def _heart_de_modelo(a):
+    """O fantoma gera segmentação heurística (ICT não vira achado); aqui simula coração de modelo."""
+    for st in a.structures:
+        if st.key == "heart":
+            st.origin = "model"
+    return a
+
+
 def test_cardiomegaly_finding_only_when_large():
     big, _ = pa_phantom(heart_rx=100)
     small, _ = pa_phantom(heart_rx=60)
-    fb = study_findings([analyze_image(big, "b", None)])
-    fs = study_findings([analyze_image(small, "s", None)])
+    fb = study_findings([_heart_de_modelo(analyze_image(big, "b", None))])
+    fs = study_findings([_heart_de_modelo(analyze_image(small, "s", None))])
     cb = [f for f in fb if f.code == "rx.cardiomegaly"]
     assert cb and cb[0].severity in ("borderline", "abnormal") and cb[0].references
     assert cb[0].references[0].id == "felson_2025"
     assert not [f for f in fs if f.code == "rx.cardiomegaly"]
-    assert any(f.severity == "normal" for f in fs)
+    assert not [f for f in fs if f.severity == "normal" and "cardio" in f.code]   # H1: ICT baixo nao afirma coracao normal
 
 
 def test_ap_tag_softens_cardiomegaly():
     big, _ = pa_phantom(heart_rx=100)
     ds = SimpleNamespace(ViewPosition="AP", BodyPartExamined="CHEST")
-    a = analyze_image(big, "b", ds)
+    a = _heart_de_modelo(analyze_image(big, "b", ds))
     assert a.view == RXView.AP
     f = [f for f in study_findings([a]) if f.code == "rx.cardiomegaly"][0]
     assert f.severity == "borderline" and any("AP" in e for e in f.evidence)
@@ -231,7 +239,7 @@ def test_model_branch_with_stubbed_segmentation(monkeypatch):
     w, _ = to_work(img)
     masks = {k: v for k, v in H.segment_chest_frontal(H.smooth(w)).items() if not k.startswith("_")}
     masks["left_scapula"] = np.zeros_like(masks["heart"])
-    monkeypatch.setattr(an.seg_model, "segment_chest_model", lambda work, prob=None: masks)
+    monkeypatch.setattr(an.seg_model, "segment_chest_model", lambda work, prob=None, use_model=None: masks)
     a = analyze_image(img, "m", SimpleNamespace(ViewPosition="PA", BodyPartExamined="CHEST"), use_model=True)
     assert {s.origin for s in a.structures} == {"model"}
     assert "PSPNet" in a.quality["segmentação"]
