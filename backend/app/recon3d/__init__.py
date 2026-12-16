@@ -26,7 +26,7 @@ _DEPTH_PRIOR = {"lung": (1.6, 0.5), "heart_vessels": (0.8, 0.6), "airway": (1.0,
 _DEFAULT_PRIOR = (0.7, 0.5)
 _SUPER_N = {"lung": 2.3}
 _ALPHA = {"lung": 0.35, "mediastinum": 0.4, "diaphragm": 0.5}
-_ALPHA_ESTIMATE = 0.6   # estrutura em uma única incidência: translúcida, nunca opaca como se fosse medida
+_ALPHA_ESTIMATE = 0.4   # estrutura em uma única incidência: translúcida, nunca opaca como se fosse medida
 
 
 class Recon3DUnavailable(HTTPException, ValueError):
@@ -83,7 +83,13 @@ def _lat_lookup(key, lat):
         if ms:
             m = np.any([x[1] for x in ms], axis=0)
             return ms[0][0], m
+    if key in ("left_diaphragm", "right_diaphragm") and "diaphragm" in lat:
+        return lat["diaphragm"]   # hemidiafragmas CXAS (só PA): profundidade real da silhueta do diafragma no perfil
     return None
+
+
+def _is_rib(k: str) -> bool:
+    return k == "ribs" or k.startswith("rib")
 
 
 def _superellipse(u, v, n):
@@ -195,6 +201,8 @@ def reconstruct(frontal: RXImageAnalysis, lateral: RXImageAnalysis):
     keys = list(F.keys())
     for k in L:
         if k not in keys and not _is_lung(k):
+            if k == "diaphragm" and ("left_diaphragm" in F or "right_diaphragm" in F):
+                continue   # já coberto pelos hemidiafragmas da PA
             keys.append(k)
 
     occ: dict[str, np.ndarray] = {}
@@ -202,7 +210,11 @@ def reconstruct(frontal: RXImageAnalysis, lateral: RXImageAnalysis):
     single: list[str] = []
     no_lat: list[str] = []   # rótulos de estruturas da PA sem máscara no perfil
     no_pa: list[str] = []    # rótulos de estruturas do perfil sem máscara na PA
+    rib_keys = []
     for k in keys:
+        if _is_rib(k) and k not in L:
+            rib_keys.append(k)   # costelas só na PA: nunca extrudadas como bloco; casca fina após os pulmões
+            continue
         fs = F.get(k)
         ls = _lat_lookup(k, L)
         st = (fs or ls)[0]
@@ -257,6 +269,30 @@ def reconstruct(frontal: RXImageAnalysis, lateral: RXImageAnalysis):
             if not both:
                 single.append(k)
                 (no_lat if ls is None else no_pa).append(st.label)
+
+    # ---- costelas (só PA): casca fina rente à superfície do casco pulmonar, apenas onde há máscara de costela
+    lung_ks = [k for k in occ if _is_lung(k)]
+    if rib_keys and lung_ks:
+        hull = np.any([occ[k] > 0.5 for k in lung_ks], axis=0)
+        zi = np.arange(NZ)[None, None, :]
+        zmin = np.where(hull, zi, NZ).min(2)
+        zmax = np.where(hull, zi, -1).max(2)
+        has = hull.any(2)
+        t = max(6.0 / vox, 2.0)
+        for k in rib_keys:
+            fs = F[k]
+            Fg = samp(fs[1], rowf, colf) & has
+            if not Fg.any():
+                continue
+            front = np.abs(zi - zmin[:, :, None]) <= t
+            back = np.abs(zi - zmax[:, :, None]) <= t
+            vol = (Fg[:, :, None] & (front | back)).astype(np.float32)
+            if vol.any():
+                st = fs[0]
+                occ[k] = vol
+                info[k] = (st.label, st.color, False, "perfil")
+                single.append(k)
+                no_lat.append(st.label)
 
     # ---- priors: concavidade medial (coração/mediastino removem pulmões)
     carve = np.zeros((NY, NX, NZ), bool)

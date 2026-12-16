@@ -89,6 +89,37 @@ def test_single_view_structure_flagged():
     assert heart and "1 incidência" in heart[0].label
 
 
+def test_costelas_e_hemidiafragmas_so_na_pa_nao_viram_blocos():
+    f, l, vols = _build()
+    r, c = _grid()
+    ribs = np.zeros((H, W), bool)
+    for y in range(80, 230, 20):   # arcos de costela atravessando os dois pulmões
+        ribs |= (np.abs(r - y) <= 3) & (np.abs(c - 150) <= 100)
+    band = (r >= 238) & (r <= 250)
+    f.structures += [
+        Structure(key="ribs", label="costelas", category="bone", color="#dddddd", mask_png_b64=_enc(ribs)),
+        Structure(key="left_diaphragm", label="hemidiafragma esquerdo", category="diaphragm", color="#ffaa00",
+                  mask_png_b64=_enc(band & (c >= 150))),
+        Structure(key="right_diaphragm", label="hemidiafragma direito", category="diaphragm", color="#ffaa00",
+                  mask_png_b64=_enc(band & (c < 150)))]
+    l.structures.append(Structure(key="diaphragm", label="diafragma", category="diaphragm", color="#ffaa00",
+                                  mask_png_b64=_enc(band & (c >= 40) & (c <= 200))))
+    glb, meshes, method = reconstruct(f, l)
+    got = {m.key: m for m in meshes}
+    lung = got["left_lung"].volume_ml + got["right_lung"].volume_ml
+    if "ribs" in got:
+        assert got["ribs"].volume_ml < 0.15 * lung, (got["ribs"].volume_ml, lung)
+        assert "estimativa" in got["ribs"].label
+    for k in ("left_diaphragm", "right_diaphragm"):
+        assert k in got and "estimativa" not in got[k].label   # tem profundidade real do perfil
+        assert got[k].volume_ml < 0.15 * lung, (k, got[k].volume_ml)
+    assert "diaphragm" not in got
+    sc = trimesh.load(io.BytesIO(glb), file_type="glb")
+    for n, g in sc.geometry.items():
+        if "ribs" in n:
+            assert g.visual.material.baseColorFactor[3] <= 0.4 * 255 + 1
+
+
 def _label(s):
     return {"left_lung": "pulmão esquerdo", "right_lung": "pulmão direito", "heart": "coração",
             "spine": "coluna", "trachea": "traqueia"}[s]
