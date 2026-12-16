@@ -25,6 +25,7 @@ NAMES = {"right_lung": "pulmão D", "left_lung": "pulmão E", "heart": "coraçã
 COND_PT = {"ideal": "ideal (oráculo)", "ideal_real": "ideal realista", "pipeline_pa": "PA real + perfil ideal",
            "pipeline": "pipeline real"}
 METHODS = ("hull", "template", "template_ef")
+PIPE = DATA / "pipeline"   # cache do pipeline 2D (run_cxas usa pipeline_cxas)
 
 
 def load(path: Path):
@@ -150,7 +151,7 @@ def masks2d_table(R) -> str:
         case = load_case(str(DATA / f"{cid}_ct.nii.gz"), str(DATA / f"{cid}_mask.nii.gz"), cid)
         ideal = {k: case.masks2d(k) for k in EVAL_KEYS}
         for vi, view in ((0, "pa"), (1, "lat")):
-            a = RXImageAnalysis.model_validate_json((DATA / "pipeline" / f"{cid}_{view}.json").read_text())
+            a = RXImageAnalysis.model_validate_json((PIPE / f"{cid}_{view}.json").read_text())
             pm = {s.key: np.asarray(Image.open(io.BytesIO(base64.b64decode(s.mask_png_b64))).convert("L")
                                     .resize((case.drr_pa.shape[1] if vi == 0 else case.drr_lat.shape[1],
                                              case.drr_pa.shape[0]), Image.NEAREST)) > 127
