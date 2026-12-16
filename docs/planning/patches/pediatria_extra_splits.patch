@@ -1,17 +1,9 @@
 --- a/backend/bench/splits.json
 +++ b/backend/bench/splits.json
-@@ -82,6 +82,34 @@
-       "id_regex": "codetest-\\d{4}",
+@@ -103,6 +103,26 @@
+       "id_regex": "totalseg:s\\d{4}",
        "test": "all",
-       "note": "CODE-test (Ribeiro 2020, 827 patients): FINAL external test, never used for tuning; run once with --i-know-this-is-the-final-external-test (marker data/bench/ecg/code_test.RUN). Prepared, not run."
-+    },
-+    "pediatria_rx": {
-+      "modality": "RX",
-+      "method": "patient_hash",
-+      "id_regex": "(?:MCUCXR|CHNCXR)_\\d{4}_[01]",
-+      "dev_pct": 70,
-+      "patient_key_regex": "^((?:MCUCXR|CHNCXR)_\\d{4})",
-+      "note": "Pediatric (<18 y) subset of Montgomery+Shenzhen (data/datasets/pediatria_rx). Same ids and same patient key as the montgomery/shenzhen entries => identical dev/test bucket (no new leakage). Evaluation-only set: 'test' ids (9 of 35) must never enter bench/tuning/*.json. MCUCXR_0264/0313/0316 are probably ONE patient: treat as test only if all three are test (see manifest extra.split_proposed)."
+       "note": "C4 (plano_fable_rx_r6): 16 TCs do TotalSegmentator v2 (CC BY 4.0; espelho HF YongchengYAO/TotalSegmentator-CT-Lite, Zenodo 10047292), splits oficiais test, com pulmões completos + coração/aorta/traqueia/esterno. DRR PA+perfil sintéticos para medir o recon3d contra rótulos 3D (bench/recon3d_gt). Nunca usar para ajustar recon3d; ids namespaced totalseg:<image_id>; casos listados em data/bench/recon3d_gt/selection.json."
 +    },
 +    "pediatria_rx_nih": {
 +      "modality": "RX",
