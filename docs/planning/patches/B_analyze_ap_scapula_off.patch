@@ -1,0 +1,25 @@
+--- a/backend/app/rx/analyze.py
++++ b/backend/app/rx/analyze.py
+@@ -1,6 +1,7 @@
+ """Orchestrates view detection, segmentation (model -> heuristic fallback), measurements."""
+ from __future__ import annotations
+ 
++import os
+ from typing import Any, Optional
+ 
+ import numpy as np
+@@ -231,8 +232,12 @@
+                         else "heurística clássica (limiar/morfologia/ridge) — baixa confiança")
+             if info["source"] == "heurística" or view is None:
+                 pass
+-            # AP/PA hint without tag: scapulae over lung fields suggest AP
+-            if origin == "model" and V.view_from_tags(ds) is None:
++            # AP/PA hint without tag: scapulae over lung fields suggest AP. R6 (lote B4): OFF by default — on IU dev
++            # (all PA by protocol) it called AP in more than 10% of rx.normal studies (trilha_r6_B_log.md), which
++            # demotes cardiomegaly to 'borderline'; without a tag the view stays "frontal (PA assumida)" (view.py).
++            # MEDLENS_RX_AP_SCAPULA=1 restores it for experiments.
++            if (origin == "model" and V.view_from_tags(ds) is None
++                    and os.environ.get("MEDLENS_RX_AP_SCAPULA", "0") == "1"):
+                 sc = masks.get("left_scapula", np.zeros_like(s, bool)) | masks.get("right_scapula", np.zeros_like(s, bool))
+                 lungs_u = masks["left_lung"] | masks["right_lung"]
+                 if sc.sum() > 0 and (sc & lungs_u).sum() / sc.sum() > 0.30:

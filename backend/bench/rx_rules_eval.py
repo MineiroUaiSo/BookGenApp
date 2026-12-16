@@ -690,14 +690,34 @@ def cmd_ctr(a) -> dict:
         r = res[mode]
         print(f"  bandas {mode}: limítrofe-ou-aumentado sens={fmt(r['limitrofe_ou_aumentado']['sens'])} espec={fmt(r['limitrofe_ou_aumentado']['spec'])}"
               f" | aumentado(abnormal) sens={fmt(r['aumentado']['sens'])} espec={fmt(r['aumentado']['spec'])}")
+    # simulate the analyze.py patch (scapula AP heuristic off): images called AP by that heuristic go back to PA
+    sim_pairs = []
+    for yy, vv, s0 in pairs:
+        s1 = dict(s0)
+        s1["images"] = [dict(r, view="PA") if (r["view"] == "AP" and "escápulas projetadas" in (r.get("quality") or {}).get("observações", "")) else r
+                        for r in s0["images"]]
+        sim_pairs.append((yy, vv, s1))
+    for mode in ("legacy", "research"):
+        with config(ctr=mode):
+            fl = [study_findings_now(p[2]) for p in sim_pairs]
+        anyc = np.array([any(f["code"] in ("rx.cardiomegaly", "rx.cardiothoracic_ratio_borderline") for f in ff) for ff in fl])
+        aug = np.array([any(f["code"] == "rx.cardiomegaly" and f["severity"] == "abnormal" for f in ff) for ff in fl])
+        res[mode + "_sem_heuristica_ap"] = {"limitrofe_ou_aumentado": {"sens": wl(int((y & anyc).sum()), int(y.sum())), "spec": wl(int((~y & ~anyc).sum()), int((~y).sum()))},
+                                            "aumentado": {"sens": wl(int((y & aug).sum()), int(y.sum())), "spec": wl(int((~y & ~aug).sum()), int((~y).sum()))}}
+        r = res[mode + "_sem_heuristica_ap"]
+        print(f"  bandas {mode} SEM heurística AP (patch): limítrofe-ou-aumentado sens={fmt(r['limitrofe_ou_aumentado']['sens'])} espec={fmt(r['limitrofe_ou_aumentado']['spec'])}"
+              f" | aumentado(abnormal) sens={fmt(r['aumentado']['sens'])} espec={fmt(r['aumentado']['spec'])}")
     # AP detection on IU (all PA by acquisition protocol per manifest): fraction of normals our untagged view calls AP
     nv = [s for s in st.values() if s["normal"]]
     ap_norm = sum(1 for s in nv if any(r["view"] == "AP" for r in s["frontals"]))
     res["ap_em_normais_iu"] = wl(ap_norm, len(nv))
+    ap_sc = sum(1 for s in nv if any(r["view"] == "AP" and "escápulas projetadas" in (r.get("quality") or {}).get("observações", "") for r in s["frontals"]))
+    res["ap_por_escapulas_em_normais_iu"] = wl(ap_sc, len(nv))
     cm = [p for p in pairs if p[0]]
     cm_ap = sum(1 for p in cm if any(r["view"] == "AP" for r in p[2]["frontals"]))
     res["ap_em_cardiomegalia_iu"] = wl(cm_ap, len(cm))
     print(f"  incidência AP estimada (sem tag) em normais IU (manifesto: PA): {fmt(res['ap_em_normais_iu'])}; em cardiomegalia: {fmt(res['ap_em_cardiomegalia_iu'])}")
+    print(f"  ... dos quais pela heurística de escápulas: {fmt(res['ap_por_escapulas_em_normais_iu'])}")
     return res
 
 

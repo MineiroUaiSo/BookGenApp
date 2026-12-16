@@ -113,3 +113,13 @@ def test_alert_definitions():
     assert E.is_alert_plan({"code": "rx.model.effusion", "severity": "borderline"})
     assert not E.is_alert_plan({"code": "rx.hemidiaphragm_elevation_left", "severity": "borderline"})
     assert not E.is_alert_plan({"code": "rx.model.effusion", "severity": "borderline", "label": "Possível derrame pleural (≈ 30%)"})
+
+
+def test_geometric_thresholds_default_and_override(monkeypatch, calib):
+    row = _row()
+    row["meas"] = {"tracheal_deviation_pct": 3.5, "tracheal_deviation": 10.0}
+    row["structs"] = {"right_lung": "model", "trachea": "model"}
+    assert "rx.tracheal_deviation" in _codes(row)                       # legacy 3.0 %
+    monkeypatch.setattr(F, "_TUNING", {"geometric_rules": {"tracheal_deviation_pct_borderline": 4.3}})
+    assert "rx.tracheal_deviation" not in _codes(row)
+    assert F.geom_threshold("costophrenic_angle_deg") == 95.0

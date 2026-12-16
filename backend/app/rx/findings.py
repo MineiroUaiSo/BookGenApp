@@ -86,6 +86,21 @@ def _ctr_research(v: float, ap: bool, vname: str, tag: str, ev: list[str], c: fl
     return []
 
 
+# Geometric rule thresholds (R6 B3): defaults = the historical constants; rx_thresholds.json "geometric_rules" may
+# override them (values fitted on rx.normal dev percentiles, see bench/rx_rules_eval.py geom).
+GEOM_DEFAULTS = {"tracheal_deviation_pct_borderline": 3.0, "tracheal_deviation_pct_abnormal": 5.0,
+                 "mediastinal_width_ratio_pct": 30.0, "costophrenic_angle_deg": 95.0,
+                 "hemidiaphragm_left_high_pct": 5.0, "hemidiaphragm_right_high_pct": 14.0,
+                 "lung_area_ratio_low": 0.55, "lung_area_ratio_high": 1.3}
+
+
+def geom_threshold(name: str) -> float:
+    try:
+        return float((_tuning().get("geometric_rules") or {}).get(name, GEOM_DEFAULTS[name]))
+    except (TypeError, ValueError):
+        return GEOM_DEFAULTS[name]
+
+
 def costophrenic_demoted() -> bool:
     """True when the geometric costophrenic-angle rule was validated with low sensitivity (R5): evidence is downgraded."""
     return bool(_tuning().get("costophrenic_rule", {}).get("demoted", False))
@@ -153,7 +168,7 @@ def _frontal_findings(img: RXImageAnalysis, tag: str) -> list[Finding]:
 
     mw, mr = _m(img, "mediastinal_width"), _val(img, "mediastinal_width_ratio")
     if mr is not None:
-        wide = mr > 30.0
+        wide = mr > geom_threshold("mediastinal_width_ratio_pct")
         if mw is not None and mw.unit == "mm":
             wide = mw.value > 80.0 or mr > 36.0
         if wide:
@@ -166,9 +181,9 @@ def _frontal_findings(img: RXImageAnalysis, tag: str) -> list[Finding]:
 
     td = _val(img, "tracheal_deviation_pct")
     tdm = _m(img, "tracheal_deviation")
-    if td is not None and abs(td) > 3.0:
+    if td is not None and abs(td) > geom_threshold("tracheal_deviation_pct_borderline"):
         side = "esquerda" if td > 0 else "direita"
-        sev = "abnormal" if abs(td) > 5.0 else "borderline"
+        sev = "abnormal" if abs(td) > max(geom_threshold("tracheal_deviation_pct_abnormal"), geom_threshold("tracheal_deviation_pct_borderline")) else "borderline"
         out.append(Finding(code="rx.tracheal_deviation", label=f"Desvio traqueal para a {side} do paciente",
                            severity=sev, evidence=[f"desvio = {_fmt_unit(tdm)} ({td:+.1f}% da largura torácica) em relação à coluna",
                                                    "avaliar tração (atelectasia/fibrose) ou empurrão (pneumotórax hipertensivo, massa, derrame volumoso); rotação do paciente pode simular"],
@@ -176,7 +191,7 @@ def _frontal_findings(img: RXImageAnalysis, tag: str) -> list[Finding]:
 
     for side, nome in (("right", "direito"), ("left", "esquerdo")):
         a = _val(img, f"costophrenic_angle_{side}")
-        if a is not None and a >= 95:
+        if a is not None and a >= geom_threshold("costophrenic_angle_deg"):
             base_conf = 0.3 if img.structures and img.structures[0].origin == "heuristic" else 0.45
             ev = [f"ângulo costofrênico estimado = {a:.0f}° (agudo é normal)",
                   "estimativa a partir da máscara pulmonar; sugere derrame/espessamento pleural — confirmar visualmente (perfil ou decúbito)"]
@@ -189,19 +204,20 @@ def _frontal_findings(img: RXImageAnalysis, tag: str) -> list[Finding]:
     d = _val(img, "hemidiaphragm_height_difference_pct")
     dmm = _m(img, "hemidiaphragm_height_difference")
     if d is not None:
-        if d < -5.0:
+        if d < -geom_threshold("hemidiaphragm_left_high_pct"):
             out.append(Finding(code="rx.hemidiaphragm_elevation_left", label="Elevação da hemicúpula esquerda (acima da direita)",
                                severity="borderline", evidence=[f"diferença D−E = {_fmt_unit(dmm)} ({d:+.1f}% da altura pulmonar); normalmente a direita é mais alta"],
                                references=[REF_FELSON, REF_SQUIRE], confidence=0.4))
-        elif d > 14.0:
+        elif d > geom_threshold("hemidiaphragm_right_high_pct"):
             out.append(Finding(code="rx.hemidiaphragm_elevation_right", label="Elevação acentuada da hemicúpula direita",
                                severity="borderline", evidence=[f"diferença D−E = {_fmt_unit(dmm)} ({d:+.1f}% da altura pulmonar)",
                                                                 "considerar paralisia frênica, atelectasia basal, derrame subpulmonar, processo subfrênico"],
                                references=[REF_FELSON, REF_SQUIRE], confidence=0.4))
 
     ar = _val(img, "lung_area_ratio_L_R")
-    if ar is not None and (ar < 0.55 or ar > 1.3):
-        lado = "esquerdo" if ar < 0.55 else "direito"
+    ar_lo, ar_hi = geom_threshold("lung_area_ratio_low"), geom_threshold("lung_area_ratio_high")
+    if ar is not None and (ar < ar_lo or ar > ar_hi):
+        lado = "esquerdo" if ar < ar_lo else "direito"
         out.append(Finding(code="rx.lung_volume_asymmetry", label=f"Assimetria de volume pulmonar (hemitórax {lado} menor/mais radiotransparente em área)",
                            severity="borderline", evidence=[f"razão de área E/D = {ar:.2f} (esperado ≈ 0,7–1,1)",
                                                             "correlacionar com perda de volume (atelectasia), derrame, pneumotórax ou rotação"],
