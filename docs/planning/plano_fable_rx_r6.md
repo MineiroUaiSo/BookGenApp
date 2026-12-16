@@ -50,11 +50,11 @@ e grava o texto exato no log antes de baixar.
 
 | Lote | Arquivos exclusivos | Depende de |
 |---|---|---|
-| **G** treino GPU → ONNX (**primeiro**) | `notebooks/`*, `backend/train_rx/`* (pacote de treino importado pelos notebooks), `backend/app/rx/seg_onnx.py`*, `backend/bench/onnx_parity.py`*, `backend/tests/test_rx_seg_onnx.py`*, `backend/tests/test_train_rx_smoke.py`*, extra `rx-onnx` em `backend/pyproject.toml`, `docs/RX-ONNX-MODELOS.md`* | registro de `paxray_train/val` em `splits.json` |
+| **G** treino GPU → ONNX (**primeiro**) | `notebooks/`*, `backend/bench/cxas_bench.py` (G0), `backend/train_rx/`* (pacote de treino importado pelos notebooks), `backend/app/rx/seg_onnx.py`*, `backend/bench/onnx_parity.py`*, `backend/tests/test_rx_seg_onnx.py`*, `backend/tests/test_train_rx_smoke.py`*, extra `rx-onnx` em `backend/pyproject.toml`, `docs/RX-ONNX-MODELOS.md`* | registro de `paxray_train/val` em `splits.json` |
 | **A** filtros | `backend/app/rx/filters.py`*, `backend/app/api/studies.py`, `backend/tests/test_rx_filters.py`*, `frontend/src/features/rx/{RXViewer,ViewerPane}.tsx`, `frontend/src/features/rx/filters.ts`*, `frontend/src/api/client.ts`, `frontend/src/types/api.ts`, `frontend/src/test/{filters.test.tsx*,client.test.ts}`, seção de endpoint em `docs/CONTRACTS.md`, linha no `README.md` | nada |
 | **B0** cache IU completo | `backend/bench/rx_round2.py` (reescrever), `data/bench/` | nada |
 | **B** alertas e regras | `backend/app/rx/{findings,measure,calibration}.py`, `backend/bench/{calibrate_rx,tune_rx_thresholds}.py`, `backend/bench/rx_rules_eval.py`*, `backend/bench/tuning/rx_*.json`, `knowledge/rx_signs.yaml`, `backend/tests/test_rx_{calibration,findings_r6*}.py`; `app/rx/{ficha,laudo}.py` só se um código de achado mudar | B0 |
-| **C** 3D + integração do perfil | ramo lateral de `seg_heuristic.py`, `backend/app/rx/seg_lateral.py`, `backend/app/recon3d/`, `backend/bench/{rx_profile_pairs,rx_profile_real}.py`, `backend/bench/rx_recon_iu.py`*, `backend/tests/test_{rx_lateral*,recon3d}.py` | C1 nada; C2 depende de G-B |
+| **C** 3D + integração do perfil | ramo lateral de `seg_heuristic.py`, `backend/app/rx/seg_lateral.py`, `backend/app/rx/cxas_runner.py`, `backend/app/recon3d/`, `backend/bench/recon3d_drr.py`*, `backend/bench/{rx_profile_pairs,rx_profile_real}.py`, `backend/bench/rx_recon_iu.py`*, `backend/tests/test_{rx_lateral*,recon3d}.py` | C1 nada; C2 depende de G-B |
 | **D** regiões não-tórax | `backend/app/rx/region.py`*, ramo `nochest` de `view.py`, `segment_abdomen`/`segment_bones`/`classify_region_heuristic` em `seg_heuristic.py`, `app/rx/scope.py`, `backend/bench/{rx_region_bench,abdomen_bench}.py`, `backend/tests/test_rx_region_r6.py`* | `europepmc_rx` em `splits.json` |
 | **E** bench + docs | `backend/bench/rx_bench.py`, `docs/benchmarks/rx.md`, `docs/benchmarks/trilha_r6_*_log.md`, `RETOMADA.md` | tudo mesclado |
 
@@ -79,6 +79,24 @@ usuário no Colab (ou o orquestrador, se tiver GPU) — o plano não pressupõe 
 crianças.** O uso pediátrico (ICT no `medlens-api`) **continua bloqueado** até avaliação em conjunto pediátrico com
 máscaras (ver G8); ICT pediátrico não usa o corte de adulto (lactente até ≈ 0,60; timo) — tabela P-CLIN-1 pendente.
 
+**G0. Antes de treinar: medir o CXAS como professor (1 dia de Sonnet, CPU, sem treino).** O CXAS já está integrado
+(`MEDLENS_RX_CXAS=1`, `seg_cxas.py` + `cxas_runner.py`, venv próprio) e já foi medido no PAX-Ray++ teste (100+100
+imagens, `trilha_r2_cxas_log.md`): PA coração 0,950 / aorta 0,897; **perfil coração 0,942, coluna 0,933** — acima de
+qualquer meta de treino do zero. Falta o que decide: (a) **20 perfis + 20 frontais IU reais** (locais), overlays
+julgados visualmente antes de qualquer número, lado a lado com o caminho atual, + sanidade anatômica automática;
+(b) latência em CPU (`cxas_bench --stage latency`) e memória; (c) lista exata de classes úteis no perfil (coração,
+vértebras, esterno, traqueia, aorta, pulmões, hemidiafragmas). Não rerodar o PAX-Ray teste só para repetir o número
+(já gasto 1 vez; citar o log). **Decisão por G0:**
+- CXAS plausível nos reais (≥ 16/20 coração e coluna; ≥ 12/20 traqueia/aorta) → **G-B vira destilação professor→aluno**:
+  CXAS pseudo-rotula perfis e o aluno pequeno aprende a reproduzi-lo; **G-A idem** (CXAS e/ou PSPNet pseudo-rotulam
+  frontais públicos reais, além dos rótulos manuais de JSRT/Montgomery/Shenzhen). O treino do zero em PAX-Ray++ fica
+  como complemento (rótulo de TC) e plano B.
+- CXAS implausível nos reais → treino direto em PAX-Ray++ train com os aumentos de G4, e o portão de G8 decide.
+Pseudo-rotulagem roda **dentro do Colab** (o CXAS usa GPU lá) sobre imagens públicas baixadas lá; nunca sobre IU local
+nem dados de paciente. Licença do aluno destilado: o card do CXAS diz MIT **e** "research use only", e os encoders
+(DINOv3/RAD-DINO) têm termos próprios não verificados → o aluno herda a dúvida; fechar o parecer (T0 pendente do
+r2-cxas) e levar ao dono (§3.1) antes de pôr qualquer aluno no `medlens-api`.
+
 **G1. Dados, licenças, splits**
 
 | Conjunto | Uso | Estruturas | Licença | Split |
@@ -89,7 +107,7 @@ máscaras (ver G8); ICT pediátrico não usa o corte de adulto (lactente até �
 | PAX-Ray++ train/val, frontal (Zenodo 23627483) | G-A treino/val | pulmões, coração, clavículas, traqueia, aorta, coluna, diafragma… (pseudo-rótulo de TC, **sintético**) | CC BY-NC 4.0 | oficial; registrar `paxray_train`/`paxray_val` |
 | PAX-Ray++ train/val, perfil | G-B treino/val | coração, coluna, esterno, traqueia, aorta, cardiomediastino; pulmões/diafragma se o JSON oficial tiver (o manifest local só lista 6 — **conferir no `paxray_train.json`**) | CC BY-NC 4.0 | oficial |
 | PAX-Ray++ test (local, 400+400) | **só teste final**, 1 execução | idem | CC BY-NC | `external_test` (já congelado) |
-| Opcional: pseudo-rótulo do PSPNet (professor) em NIH ChestX-ray14 (amostra de 5–10 mil) | pré-treino/destilação de G-A (reais, variedade AP/portátil) | as 14 do ChestX-Det | NIH: uso livre com citação **(conferir)**; pesos TXRV **(conferir)** | `dev_only`; nunca métrica |
+| Pseudo-rótulo de professor (CXAS se G0 aprovar; PSPNet sempre) em NIH ChestX-ray14 (amostra de 5–10 mil frontais; perfis reais públicos: PadChest/CheXpert têm perfil mas exigem cadastro — **conferir**; sem perfis reais abertos, destilar nos perfis PAX-Ray++ train com aumentos) | destilação de G-A e G-B (reais, variedade AP/portátil) | as do professor, mapeadas para os canais do aluno | NIH: uso livre com citação **(conferir)**; pesos TXRV **(conferir)** | `dev_only`; nunca métrica |
 | Opcional: CheXmask (PhysioNet) | G-A treino extra (pulmões+coração em imagens reais) | pulmões, coração | CC BY 4.0 para máscaras **(conferir)**; imagens de origem têm termos próprios — usar só as de acesso aberto | `dev_only` |
 | IU (20 perfis + 20 frontais) | **só sanidade visual local** depois do treino | – | CC BY-NC-ND | dev; nunca sobe ao Colab |
 
@@ -109,7 +127,8 @@ para onde, e onde hospedar os pesos (fora do git: `weights/` local + repositóri
   variante NC). Conjuntos com rótulo parcial → **perda mascarada por canal** (Montgomery/Shenzhen só contribuem nos
   pulmões). Canais G-B: `heart, spine, sternum, trachea, aorta, lung_field, diaphragm` (os dois últimos só se houver
   rótulo; senão continuam vindo de `seg_lateral`).
-- Perda Dice + BCE; AdamW, cosine, AMP; 60–100 épocas; lote 16 @512 na T4. Estimativa: G-A ≈ 1–2 h, G-B ≈ 1–2 h.
+- Perda Dice + BCE; AdamW, cosine, AMP; 60–100 épocas; lote 16 @512 na T4. Estimativa: G-A ≈ 1–2 h, G-B ≈ 1–2 h; pseudo-rotulagem com CXAS na T4 ≈ 1–2 h para 10 mil imagens (medir em 100 antes).
+- Destilação: perda nos rótulos duros do professor (limiar 0,5) + rótulos manuais/TC onde existem, com peso maior para estes; descartar pseudo-rótulos que falhem na sanidade anatômica; canal sem rótulo confiável fica mascarado na perda.
 
 **G3. Pré-processamento idêntico treino × inferência (fonte única em `backend/train_rx/preprocess.py`, numpy puro,
 importado também por `app/rx/seg_onnx.py`):** cinza → autocrop de bordas planas (`_common.autocrop`) → redimensionar
@@ -132,7 +151,7 @@ troca os canais D/E** no frontal (ou não usar flip no frontal); no perfil o fli
   usar só fotometria agressiva e validar visualmente no IU local).
 
 **G5. Estrutura dos notebooks (`notebooks/`, executáveis de cima a baixo na T4 grátis; também rodam no Kaggle)**
-- `rx_seg_frontal_train.ipynb`, `rx_seg_lateral_train.ipynb`, `rx_seg_export_eval.ipynb`. Notebooks **finos**: células
+- `rx_seg_pseudolabel.ipynb` (professor → máscaras em cache no Drive), `rx_seg_frontal_train.ipynb`, `rx_seg_lateral_train.ipynb`, `rx_seg_export_eval.ipynb`. Notebooks **finos**: células
   chamam funções de `backend/train_rx/` (dados, modelo, treino, export) — a lógica fica em `.py` testável.
 - Células: (0) aviso "não suba dados de pacientes; só datasets públicos" + checagem de GPU; (1) `git clone` do
   repositório na branch + `pip install` fixado (versões travadas num `notebooks/requirements-colab.txt`); (2) montar
@@ -181,7 +200,7 @@ enquanto isso `cxas_bench.py`-style script local)
 | G-A | robustez (dev): mesma imagem invertida, rot ±10°, 256 px, JPEG q30, foto simulada | queda de Dice ≤ 0,05 vs limpa |
 | G-A | sanidade visual: 20 frontais IU locais + 10 DICOM de exemplo (overlays vistos com Read, lado a lado com PSPNet) | ≥ 18/20 plausíveis; nenhum erro de lado |
 | G-B | PAX-Ray++ **val** (dev) | coração ≥ 0,70; coluna ≥ 0,65; traqueia ≥ 0,40; aorta ≥ 0,35; esterno ≥ 0,45 |
-| G-B | PAX-Ray++ **teste** local (400), 1 execução | coração ≥ 0,65 (hoje 0,50 PSPNet+priors); demais reportados |
+| G-B | PAX-Ray++ **teste** local (400), 1 execução | coração ≥ 0,65 (hoje 0,50 PSPNet+priors); se destilado, coração ≥ 0,85 e ≥ professor − 0,05 por estrutura; demais reportados. Ressalva: o CXAS pode ter visto esses volumes (log r2-cxas) → número possivelmente otimista |
 | G-B | **20 perfis IU reais** (locais; julgados visualmente **antes** de ver Dice, lado a lado com o caminho atual) + sanidade automática (coluna posterior ao coração, traqueia acima, esterno anterior) | ≥ 16/20 plausíveis para coração e coluna; ≥ 12/20 traqueia/aorta. **Passa no sintético e falha aqui → não ligar**; documentar |
 | ambos | paridade/latência/tamanho (G6, G2) | cumpridos |
 | pediatria | conjunto pediátrico com máscaras (a obter; candidatos a avaliar licença: VinDr-PCXR, pediátricos do Shenzhen/Montgomery por idade no manifest) | **sem isso, flag pediátrica permanece desligada**; registrar N pediátrico existente no dev como descritivo |
@@ -318,6 +337,22 @@ metadado) serve só de "antes". Depois: (a) perfis que viram `OTHER`: ajustar a 
 inglês (pendência D3). Metas: 3D montado em ≥ 0,90 dos pares detectados (N ≥ 100); par detectado em ≥ 0,85 dos estudos
 com 2 imagens; 36/40 sintéticos sem regressão (1 execução).
 
+**C3. Landmarks do CXAS para alinhar PA × perfil (só com `MEDLENS_RX_CXAS=1`).** `cxas_runner.py` hoje devolve só
+máscaras; acrescentar a chamada ao `LandmarkDetector` (carina, ápices, cúpulas, níveis costais) e devolver no JSON.
+`recon3d`: registro vertical perfil→frontal por carina + ápice + cúpulas quando os landmarks existirem nas duas
+incidências (hoje: extensão das máscaras); sem landmarks, caminho atual. Subproduto para o lote B (só leitura, não
+editar `measure.py` aqui): nível costal da cúpula como medida de inspiração — entregar como patch ao orquestrador.
+Aceite: nos pares IU de C1, erro de alinhamento (diferença de altura relativa carina/cúpula entre as incidências após
+o registro) menor que o do método atual em ≥ 70% dos pares; latência adicional anotada. Mesmo bloqueio de licença do CXAS.
+
+**C4. Verdade 3D sintética para o `recon3d` (só bench; nada no runtime).** `bench/recon3d_drr.py`*: TC de tórax aberta
+(conferir licença do conjunto antes; candidatos no `docs/research/repos_rx.md` §2) → DiffDRR (MIT) em 0° e 90° →
+TotalSegmentator (Apache-2.0; conferir licença dos pesos da tarefa) dá pulmões/coração/aorta/traqueia/coluna 3D →
+comparar com as malhas do `recon3d` (Dice volumétrico após alinhar por caixa, razão de volumes, distância de
+superfície). N alvo 20–30 TCs; registrar a fonte em `splits.json` como `external_test`. Pesado para CPU (DRR 256²):
+pode rodar no mesmo Colab do lote G (`notebooks/recon3d_drr_eval.ipynb`). Sem meta de aprovação nesta rodada — é a
+primeira medida quantitativa do 3D; reportar com a ressalva "sintético, não RX clínico; aproximação, nunca TC".
+
 **C2. Estruturas reais no perfil.** Caminho principal = modelo **G-B** (lote G), ligado só se passar o portão de G8.
 Tarefas deste lote: adaptar `recon3d` para usar aorta/traqueia/esterno de modelo quando existirem (hoje estimativas),
 manter rótulo "estimativa" no que continuar prior, e repetir C1 com G-B ligado (antes × depois do funil e da fração de
@@ -343,6 +378,9 @@ spine 61) depois de registrada em `splits.json`; rótulo fraco (legenda; painéi
 5. Descrição honesta por região, **sem achado novo** (política (d) de `abdome_spec.md`): abdome — mapa de gás,
    distribuição central × periférica, lúmen em mm só com spacing; "ar livre" não vira achado; ossos — máscara óssea +
    região + "alinhamento e corticais devem ser avaliados visualmente (filtros Bordas/Janela óssea)".
+6. Fora desta rodada, registrados como próximos (ver §4): MedSAM (Apache-2.0) para "delimitar estrutura" por caixa em
+   não-tórax (`rx/seg_prompt.py`, lento em CPU: 10–30 s no encoder); `ianpan/bone-age` (Apache-2.0) como `rx/msk.py`
+   de ensino; RAD-DINO como sonda linear de região se o item 3 não bastar (licença "pesquisa" → decisão do dono).
 Metas: 90 manuais ≥ 0,85 (IC inferior ≥ 0,76); teste por legenda ≥ 0,80; tórax sem regressão (JSRT 100%, IU manual
 ≥ 0,95, PAX-Ray PA 0,99); nenhuma figura não-tórax com achado torácico; tempo em não-tórax +20% no máximo.
 
@@ -359,6 +397,14 @@ Metas: 90 manuais ≥ 0,85 (IC inferior ≥ 0,76); teste por legenda ≥ 0,80; t
 4. `trilha_r6_*_log.md` por lote (inclusive negativos), `RETOMADA.md`, `README.md`, `docs/RX-ONNX-MODELOS.md`,
    `docs/MODELOS-DESCRICAO-COMPLETA.md` se algum código de achado mudou.
 
+### Lote F (opcional, só bench) — Métrica objetiva do laudo
+
+`backend/bench/report_eval.py`*: comparar a descrição/laudo gerados (determinístico e IA) com os laudos do IU (dev):
+F1 por rótulo com o CheXpert labeler (MIT, regras) e RadGraph-F1 (MIT); CheXbert só depois de ler a licença. Texto do
+IU fica local; ao provedor de IA só vai o que a política atual já permite (texto anonimizado, sem imagem por padrão).
+Arquivos exclusivos: o próprio script + `tests/test_report_eval.py`* (com textos sintéticos). Sem meta: primeira linha
+de base; ressalva de estilo (laudo IU ≠ nosso laudo; usar F1 por rótulo). Independente dos demais lotes.
+
 ## 3. Decisões que só o dono toma
 
 1. Pesos treinados com dado CC BY-NC (PAX-Ray++): aceitar uso não comercial? Qual variante de G-A vai ao `medlens-api`
@@ -367,17 +413,23 @@ Metas: 90 manuais ≥ 0,85 (IC inferior ≥ 0,76); teste por legenda ≥ 0,80; t
 3. Credencial PhysioNet/Kaggle (VinDr-CXR, BRAX, VinBigData) para teste externo de alertas.
 4. Faixa cinzenta do ICT (0,47–0,53) — B4 entrega a tabela.
 5. Registrar `paxray_train`/`paxray_val`/`europepmc_rx` em `splits.json`.
-6. CXAS no perfil (pesquisa) caso G-B não passe no real.
+6. CXAS: usar como professor da destilação e/ou ligado direto no perfil (card MIT + "research use only"; encoders a verificar).
 7. Região automática no `medlens-api` (aviso de divergência ou nada).
 
-## 4. Repositórios externos a avaliar
+## 4. Repositórios externos (triagem do orquestrador: `docs/research/repos_rx.md` — ler lá licenças e vereditos)
 
-_(seção reservada — o orquestrador preenche: robocorp/example-x-ray-image-processing já coberto no lote A;
-Saurabh-66/2D-X-ray-to-3D-Bone-Reconstruction, shree-aru/xray-3d-converter, caiyuanhao1998/SAX-NeRF,
-Hitheshkaranth/VoxelRadAI_Terminal e outros a triar. Critérios sugeridos: licença do código **e** dos pesos/dados;
-roda em CPU em < 30 s; entrada = 2 incidências não calibradas (métodos tipo NeRF/CT esparso pressupõem dezenas de
-projeções com geometria conhecida — provável não se aplicar); validado em RX clínico real, não só DRR; nunca
-apresentar como TC.)_
+| Repositório | Veredito | Onde entra neste plano |
+|---|---|---|
+| robocorp/example-x-ray-image-processing | demo de filtros `scipy.ndimage` | Lote A (só inspiração, citado) |
+| CXAS (ConstantinSeibold/ChestXRayAnatomySegmentation) — já opcional | estender | G0 (professor), G-A/G-B (destilação), C3 (landmarks), C2 (alternativa direta) |
+| DiffDRR (MIT) + TotalSegmentator (Apache-2.0) | adotar só em bench | C4 (verdade 3D sintética); também gera pares PA+perfil com rótulo limpo para G-B |
+| RadGraph + CheXpert labeler (MIT) | adotar em bench | Lote F |
+| MedSAM (Apache-2.0) | adaptar depois | D.6 (não-tórax por caixa) — próxima rodada |
+| ianpan/bone-age (Apache-2.0) | adotar depois | D.6 (`rx/msk.py`, ensino) — próxima rodada |
+| RAD-DINO | adaptar se preciso | D.3 plano B (licença "pesquisa") |
+| ianpan/chest-x-ray-basic | **sem licença** | só comparação offline de `view.py`/segmentação; nunca distribuir nem destilar |
+| CheXmask-U / HybridGNet (GPL-3) | só ideia | não importar; incerteza de contorno como ideia de QC do ICT |
+| Saurabh-66/2D-X-ray-to-3D-Bone-Reconstruction, shree-aru/xray-3d-converter, SAX-NeRF, VoxelRadAI_Terminal | pular (sem licença / pseudo-profundidade / exige dezenas de projeções calibradas / só UX) | nada; o 3D continua casco visual + prior, nunca apresentado como TC |
 
 ## 5. Estado deixado por esta sessão de planejamento
 
