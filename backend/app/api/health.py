@@ -95,4 +95,11 @@ def health():
         ai = False
     models = component_status()
     degraded = sorted(k for k, v in models.items() if v != "ok")
-    return {"status": "ok", "ai_available": ai, "models": models, "degraded": degraded}
+    seg = {"frontal": {}, "perfil": {}}
+    try:
+        from app.rx import seg_onnx
+
+        seg = {k: seg_onnx.info(k) for k in ("frontal", "perfil")}   # backend pedido + sha/versao do modelo ONNX (se carregado)
+    except Exception:
+        pass
+    return {"status": "ok", "ai_available": ai, "models": models, "degraded": degraded, "seg_backend": seg}
