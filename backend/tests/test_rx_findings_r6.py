@@ -1,0 +1,114 @@
+"""R6 lote B: 'possível' alert zone, opacity-group merge, ICT bands behind a flag, B0 cache folds (no models)."""
+import pytest
+
+from app.rx import calibration as CAL
+from app.rx import findings as F
+from bench import rx_round2 as R2
+from bench import rx_rules_eval as E
+
+CURVE = {"Effusion": {"x": [0.0, 0.2, 0.3, 0.6, 1.0], "y": [0.0, 0.05, 0.1, 0.5, 1.0],
+                      "raw_low": 0.2, "raw_possible": 0.45, "raw_high": 0.6, "p_low": 0.05, "p_high": 0.5},
+         "Consolidation": {"x": [0.0, 1.0], "y": [0.0, 1.0], "raw_low": 0.2, "raw_possible": 0.4, "raw_high": 0.6},
+         "Lung Opacity": {"x": [0.0, 1.0], "y": [0.0, 1.0], "raw_low": 0.2, "raw_possible": 0.4, "raw_high": 0.6}}
+
+
+@pytest.fixture
+def calib(monkeypatch):
+    monkeypatch.setattr(CAL, "_CALIB", {k: dict(v) for k, v in CURVE.items()})
+    monkeypatch.setattr(F, "_TUNING", {"default": 0.65, "thresholds": {}})
+
+
+def _row(scores=None, ctr=None, view="PA", quality=None):
+    meas = {"cardiothoracic_ratio": ctr} if ctr is not None else {}
+    return {"view": view, "region": "chest", "meas": meas, "structs": {"right_lung": "model", "heart": "model"},
+            "quality": quality or {}, "scores": scores or {}}
+
+
+def _codes(row):
+    return {f.code: f for f in F.study_findings([E.image_ns(row)])}
+
+
+@pytest.mark.parametrize("score,z", [(0.1, "nao_sugerido"), (0.3, "indeterminado"), (0.5, "possivel"), (0.7, "sugestivo")])
+def test_possible_zone_between_indeterminate_and_suggestive(calib, score, z):
+    assert CAL.zone("Effusion", score) == z
+
+
+def test_file_without_possible_cut_keeps_three_zones(monkeypatch):
+    e = {k: v for k, v in CURVE["Effusion"].items() if k != "raw_possible"}
+    monkeypatch.setattr(CAL, "_CALIB", {"Effusion": e})
+    assert CAL.zone("Effusion", 0.5) == "indeterminado" and CAL.zone("Effusion", 0.7) == "sugestivo"
+
+
+def test_possible_finding_label_and_probability(calib):
+    f = _codes(_row({"Effusion": 0.5}))["rx.model.effusion"]
+    assert f.label.startswith("Possível derrame pleural") and "%" in f.label and f.severity == "borderline"
+    assert f.confidence <= 0.45
+    g = _codes(_row({"Effusion": 0.7}))["rx.model.effusion"]
+    assert g.label.startswith("Sugestivo de derrame pleural")
+
+
+def test_opacity_group_shows_only_the_strongest(calib):
+    fs = _codes(_row({"Consolidation": 0.7, "Lung Opacity": 0.5}))
+    assert "rx.model.consolidation" in fs and "rx.model.lung_opacity" not in fs
+    assert any("opacidade pulmonar" in e for e in fs["rx.model.consolidation"].evidence)
+
+
+def test_ctr_bands_default_is_legacy(monkeypatch, calib):
+    monkeypatch.delenv("MEDLENS_RX_CTR_BANDS", raising=False)
+    assert F.ctr_bands_mode() == "legacy"
+    assert "rx.cardiomegaly" not in _codes(_row(ctr=0.48)) and "rx.cardiothoracic_ratio_borderline" not in _codes(_row(ctr=0.48))
+    assert _codes(_row(ctr=0.52))["rx.cardiomegaly"].severity == "borderline"
+    assert _codes(_row(ctr=0.56))["rx.cardiomegaly"].severity == "abnormal"
+
+
+def test_ctr_research_bands_pa_and_ap(monkeypatch, calib):
+    monkeypatch.setenv("MEDLENS_RX_CTR_BANDS", "research")
+    assert "rx.cardiothoracic_ratio_borderline" in _codes(_row(ctr=0.47))
+    assert not _codes(_row(ctr=0.44))
+    assert _codes(_row(ctr=0.56))["rx.cardiomegaly"].severity == "abnormal"
+    bad = {"rotação": "possível rotação (assimetria 0.4)"}
+    assert _codes(_row(ctr=0.56, quality=bad))["rx.cardiomegaly"].severity == "borderline"
+    ap = _codes(_row(ctr=0.58, view="AP"))
+    assert "rx.cardiothoracic_ratio_borderline" in ap and "rx.cardiomegaly" not in ap
+    assert _codes(_row(ctr=0.62, view="AP"))["rx.cardiomegaly"].severity == "borderline"
+
+
+def test_ctr_bands_from_tuning_file(monkeypatch):
+    monkeypatch.delenv("MEDLENS_RX_CTR_BANDS", raising=False)
+    monkeypatch.setattr(F, "_TUNING", {"ctr_bands": {"mode": "research"}})
+    assert F.ctr_bands_mode() == "research"
+    monkeypatch.setattr(F, "_TUNING", {"ctr_bands": {"mode": "bogus"}})
+    assert F.ctr_bands_mode() == "legacy"
+
+
+def test_ficha_and_laudo_carry_possible_zone():
+    from app.rx import ficha
+    from app.rx.laudo import _sinais
+    assert CAL.ZONE_POSSIBLE in ficha.ZONAS_COM_FATO
+    fato = ficha.Fato(id="F1", chave="modelo.effusion", valor=0.3, nivel=ficha.Nivel.SUGERIDO_MODELO, regiao="pleura",
+                      origem="modelo", imagem=1, zona="possivel")
+    fake = type("Fi", (), {"fatos": (fato,)})()
+    txt = " ".join(fr.texto for fr in _sinais(fake))
+    assert "possível" in txt and "indeterminado" not in txt
+
+
+def test_claim_check_possible_zone_sustains_like_suggestive():
+    from app.rx.claim_check import Fatos
+    f = Fatos({}, (), {"Effusion": "possivel", "Edema": "indeterminado"}, {})
+    assert f.escore_sustenta("Effusion") and not f.escore_sustenta("Edema")
+
+
+def test_b0_folds_are_by_study_and_iu_is_dev_only():
+    assert R2.cv_fold("CXR10") == R2.cv_fold("CXR10") and 0 <= R2.cv_fold("CXR10") < 5
+    assert not hasattr(R2, "split_of")
+    assert R2.split_for("iu_xray", "CXR1_IM-0001-1001") == ("dev", False)
+    sp, _ = R2.split_for("europepmc_rx", "PMC123_fig1")
+    assert sp in ("dev", "test")
+
+
+def test_alert_definitions():
+    assert not E.is_alert({"code": "rx.model_indeterminate.effusion", "severity": "borderline"})
+    assert not E.is_alert({"code": "rx.technique_limitations", "severity": "borderline"})
+    assert E.is_alert({"code": "rx.hemidiaphragm_elevation_left", "severity": "borderline"})
+    assert E.is_alert_plan({"code": "rx.model.effusion", "severity": "borderline"})
+    assert not E.is_alert_plan({"code": "rx.hemidiaphragm_elevation_left", "severity": "borderline"})

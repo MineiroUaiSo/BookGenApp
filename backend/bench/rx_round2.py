@@ -126,6 +126,33 @@ def run_extract(task: dict) -> dict:
     return out
 
 
+def run_scores(task: dict) -> dict:
+    """Fast DenseNet-only pass (no PSPNet): same preprocessing as analyze_image (u8, burned-text scrub, polarity without
+    the PSP arbitration, autocrop, to_work) then seg_model.pathology_scores. Used to get the full-N score table for the
+    alert calibration while the slow cache fills; `check-scores` verifies it against the full analysis rows."""
+    out = {k: task[k] for k in ("key", "source", "id", "group", "split", "split_pending", "fold", "labels",
+                                "raw_labels", "gt_view")}
+    try:
+        from app.dicom.burned_text import scrub as scrub_burned_text, scrub_enabled
+        from app.rx import seg_model
+        from app.rx._common import autocrop, polarity_margin, to_work
+        from app.rx.analyze import _as_u8
+        img = _as_u8(load_gray(Path(task["root"]) / task["path"], 1024))
+        if scrub_enabled():
+            img, _ = scrub_burned_text(img, None)
+        m = polarity_margin(img)
+        out["polarity_margin"] = round(float(m), 4)
+        if m > 0.12:
+            img = (255 - img).astype(np.uint8)
+        imgc, _ = autocrop(img)
+        work, _ = to_work(imgc)
+        out["scores"] = seg_model.pathology_scores(work, True)
+        out["ok"] = bool(out["scores"])
+    except Exception as e:
+        out.update(ok=False, error=f"{type(e).__name__}: {e}")
+    return out
+
+
 def load_npz(row: dict) -> dict:
     """-> {'img': uint8 HxW, 'shape': (H, W), <structure key>: bool HxW}"""
     z = np.load(r2_dir() / "npz" / f"{row['source']}__{row['id']}.npz")
@@ -195,10 +222,28 @@ def build_extract_tasks(source: str, limit: Optional[int], seed: int = 0, epmc_s
     return tasks
 
 
-def load_rows(source: str, ok_only: bool = True) -> list[dict]:
+def _frontal_first(tasks: list[dict]) -> list[dict]:
+    """Stable execution-order tiers (the sample itself is unchanged): (0) non-lateral images of rx.normal studies and of
+    effusion/costophrenic studies, (1) non-lateral images of other target studies, (2) other non-lateral images,
+    (3) laterals (classified by us anyway; the alert/rule work needs frontals). Study order inside a tier is the fixed
+    shuffled order. Lets B2/B3 start on a complete-by-tier subset on a shared, slow machine."""
+    eff = {"rx.pleural_effusion", "rx.costophrenic_blunting"}
+
+    def tier(t):
+        if (t["gt_view"] or "").upper() == "LATERAL":
+            return 3
+        raw = set(t["raw_labels"])
+        if "rx.normal" in raw or raw & eff:
+            return 0
+        return 1 if raw & set(IU_TARGET_LABELS) else 2
+    return sorted(tasks, key=tier)
+
+
+def load_rows(source: str, ok_only: bool = True, kind: str = "") -> list[dict]:
     src = {"iu": "iu_xray", "epmc": "europepmc_rx"}[source]
     out = {}
-    for p in sorted(r2_dir().glob(f"{src}*.jsonl")):
+    pat = f"scores_{src}*.jsonl" if kind == "scores" else f"{src}*.jsonl"
+    for p in sorted(r2_dir().glob(pat)):
         for line in p.open(encoding="utf-8"):
             try:
                 d = json.loads(line)
@@ -211,17 +256,21 @@ def load_rows(source: str, ok_only: bool = True) -> list[dict]:
 
 
 def cmd_extract(args) -> int:
-    tasks = build_extract_tasks(args.source, args.limit, epmc_scope=args.epmc_scope)
+    scores = args.cmd == "scores"
+    tasks = _frontal_first(build_extract_tasks(args.source, args.limit, epmc_scope=args.epmc_scope))
+    if scores:
+        tasks = [t for t in tasks if (t["gt_view"] or "").upper() != "LATERAL"]
     src = tasks[0]["source"] if tasks else ""
-    done = {r["key"] for r in load_rows(args.source, ok_only=False)}
+    done = {r["key"] for r in load_rows(args.source, ok_only=False, kind="scores" if scores else "")}
     todo = [t for t in tasks if t["key"] not in done]
-    print(f"[extract {args.source}] {len(tasks)} images, {len(todo)} new", flush=True)
+    print(f"[{args.cmd} {args.source}] {len(tasks)} images, {len(todo)} new", flush=True)
     if not todo:
         return 0
-    outp = r2_dir() / f"{src}.{os.getpid()}.jsonl"
+    outp = r2_dir() / f"{'scores_' if scores else ''}{src}.{os.getpid()}.jsonl"
     t0 = time.time()
     with outp.open("a", encoding="utf-8") as f, ProcessPoolExecutor(args.workers, initializer=_init_worker) as ex:
-        futs = [ex.submit(run_extract, t) for t in todo]
+        # the pool's work queue is FIFO: frontal-first submission order is (roughly) the completion order
+        futs = [ex.submit(run_scores if scores else run_extract, t) for t in todo]
         for n, fu in enumerate(as_completed(futs), 1):
             f.write(json.dumps(fu.result(), ensure_ascii=False, default=float) + "\n")
             f.flush()
@@ -252,7 +301,7 @@ def cmd_counts(args) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name, fn in (("extract", cmd_extract), ("counts", cmd_counts)):
+    for name, fn in (("extract", cmd_extract), ("scores", cmd_extract), ("counts", cmd_counts)):
         e = sub.add_parser(name)
         e.add_argument("--source", choices=["iu", "epmc"], required=True)
         e.add_argument("--workers", type=int, default=2, help="shared machine: keep <= 2")

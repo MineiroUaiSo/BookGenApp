@@ -17,7 +17,7 @@ from .measure import ICT_INCERTEZA_TXT
 VERSAO = "rx_ficha/v1"
 REGIOES = ("pleura", "pulmoes", "mediastino_hilos", "coracao_vasos", "diafragma", "ossos_partes_moles", "dispositivos")
 LIMITE_ICT = 0.50
-ZONAS_COM_FATO = (CAL.ZONE_SUGGESTIVE, CAL.ZONE_INDETERMINATE)
+ZONAS_COM_FATO = (CAL.ZONE_SUGGESTIVE, CAL.ZONE_POSSIBLE, CAL.ZONE_INDETERMINATE)
 
 
 class Nivel(str, Enum):

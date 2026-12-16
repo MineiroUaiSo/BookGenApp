@@ -164,7 +164,7 @@ def _sinais(f: Ficha) -> list[Frase]:
         if x.nivel != Nivel.SUGERIDO_MODELO:
             continue
         nome = _PATOLOGIA_DE.get(x.chave, x.chave)
-        if x.zona == "sugestivo":
+        if x.zona in ("sugestivo", "possivel"):        # ambos viram "possível" (teto do nível SUGERIDO_MODELO)
             p = (f"probabilidade calibrada ≈ {_n(float(x.valor))}" if x.valor is not None
                  else "escore bruto, sem calibração")
             t = f"Modelo auxiliar: possível {nome} ({p}); escore de modelo; não confirma nem afasta."

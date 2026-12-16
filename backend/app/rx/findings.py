@@ -50,6 +50,42 @@ def model_threshold(pathology: str) -> float:
         return MODEL_THRESHOLD
 
 
+# ICT bands (R6, B4). "legacy" (default) = current behaviour: PA > 0,50 borderline / >= 0,55 abnormal, AP > 0,50
+# borderline. "research" = bands of docs/research/ict_faixa_cinzenta.md §3.2 (PA limítrofe 0,45-0,55, aumentado > 0,55;
+# AP limítrofe 0,50-0,60, > 0,60 sugere aumento, never 'abnormal'). NOT approved by the owner yet: opt-in only, via
+# MEDLENS_RX_CTR_BANDS=research or {"ctr_bands": {"mode": "research"}} in rx_thresholds.json.
+CTR_BANDS_RESEARCH = {"PA": (0.45, 0.55), "AP": (0.50, 0.60)}
+
+
+def ctr_bands_mode() -> str:
+    env = os.environ.get("MEDLENS_RX_CTR_BANDS", "").strip().lower()
+    if env in ("legacy", "research"):
+        return env
+    mode = str((_tuning().get("ctr_bands") or {}).get("mode", "legacy")).lower()
+    return mode if mode in ("legacy", "research") else "legacy"
+
+
+def _ctr_research(v: float, ap: bool, vname: str, tag: str, ev: list[str], c: float, tech_ok: bool) -> list[Finding]:
+    lo, hi = CTR_BANDS_RESEARCH["AP" if ap else "PA"]
+    vt = f"{v:.2f}".replace(".", ",")
+    lot, hit = f"{lo:.2f}".replace(".", ","), f"{hi:.2f}".replace(".", ",")
+    if v > hi:
+        if ap:
+            return [Finding(code="rx.cardiomegaly", label=f"Sugere aumento da silhueta cardíaca (ICT > {hit} em AP) — AP magnifica; confirmar em PA/perfil",
+                            severity="borderline", evidence=ev + [f"ICT {vt} acima de {hit} (corte de AP; o corte de 0,50 de PA não vale em AP)"],
+                            references=[REF_FELSON, REF_SQUIRE], confidence=c * 0.8)]
+        return [Finding(code="rx.cardiomegaly", label=f"Sugere aumento da silhueta cardíaca (ICT > {hit} em PA)",
+                        severity="abnormal" if tech_ok else "borderline",
+                        evidence=ev + ([] if tech_ok else ["limitação técnica (rotação/inspiração) pode alargar a silhueta"]),
+                        references=[REF_FELSON, REF_SQUIRE], confidence=c)]
+    if v >= lo:
+        return [Finding(code="rx.cardiothoracic_ratio_borderline",
+                        label=f"Índice cardiotorácico na faixa limítrofe ({lot}–{hit} em {vname}): não permite afirmar nem excluir aumento da silhueta cardíaca",
+                        severity="borderline", evidence=ev + ["incerteza da estimativa automática ≈ ±0,05; conferir manualmente e correlacionar com perfil e clínica"],
+                        references=[REF_FELSON, REF_SQUIRE], confidence=round(c * 0.6, 2))]
+    return []
+
+
 def costophrenic_demoted() -> bool:
     """True when the geometric costophrenic-angle rule was validated with low sensitivity (R5): evidence is downgraded."""
     return bool(_tuning().get("costophrenic_rule", {}).get("demoted", False))
@@ -99,7 +135,11 @@ def _frontal_findings(img: RXImageAnalysis, tag: str) -> list[Finding]:
         c = _origin_conf(img, "heart", 0.7, 0.45)
         ev = [f"índice cardiotorácico = {v:.2f} (incidência {vname}{tag})",
               "ICT de modelo com incerteza de ±0,05; a máscara do coração pode estar subestimada"]
-        if v > 0.50:
+        if ctr_bands_mode() == "research":
+            rot, ins = img.quality.get("rotação", ""), img.quality.get("inspiração", "")
+            tech_ok = not (rot.startswith("possível") or ins.startswith("possivelmente"))
+            out.extend(_ctr_research(v, ap, vname, tag, ev, c, tech_ok))
+        elif v > 0.50:
             if ap:
                 out.append(Finding(code="rx.cardiomegaly", label="Aumento da silhueta cardíaca (ICT > 0,50) — incidência AP magnifica o coração",
                                    severity="borderline", evidence=ev + ["em AP o ICT é superestimado; confirmar em PA/perfil"],
@@ -178,9 +218,15 @@ def _frontal_findings(img: RXImageAnalysis, tag: str) -> list[Finding]:
     return out
 
 
+# R6 (B1 iii): Consolidation/Pneumonia/Lung Opacity/Infiltration overlap heavily (same IU label family); only the
+# strongest one is shown, the others go into its evidence. Codes are unchanged (rx.model.<pathology>).
+OPACITY_GROUP = ("Consolidation", "Pneumonia", "Lung Opacity", "Infiltration")
+_ZONE_RANK = {CAL.ZONE_SUGGESTIVE: 3, CAL.ZONE_POSSIBLE: 2, CAL.ZONE_INDETERMINATE: 1}
+
+
 def _model_findings(img: RXImageAnalysis) -> list[Finding]:
-    """Model-score findings. With a calibration curve: zones 'sugestivo' / 'indeterminado' on the calibrated probability
-    ('não sugerido' emits nothing). Without one: legacy raw score >= per-pathology threshold (unchanged behaviour)."""
+    """Model-score findings. With a calibration curve: zones 'sugestivo' / 'possível' / 'indeterminado' on the calibrated
+    probability ('não sugerido' emits nothing). Without one: legacy raw score >= per-pathology threshold (unchanged)."""
     out: list[Finding] = []
     cands = []
     for k, v in img.model_scores.items():
@@ -192,10 +238,19 @@ def _model_findings(img: RXImageAnalysis) -> list[Finding]:
                 cands.append((k, v, CAL.ZONE_SUGGESTIVE, None))
         elif z != CAL.ZONE_NOT_SUGGESTED:
             cands.append((k, v, z, CAL.calibrated_probability(k, v)))
+    grouped = [c for c in cands if c[0] in OPACITY_GROUP]
+    merged_note: list[str] = []
+    if len(grouped) > 1:
+        best = max(grouped, key=lambda c: (_ZONE_RANK.get(c[2], 0), c[3] if c[3] is not None else -1, c[1]))
+        merged_note = [f"mesmo grupo de opacidade: {PATHO_PT[c[0]]} ({c[2].replace('possivel', 'possível').replace('nao_', 'não ')}, escore {c[1]:.2f})"
+                       for c in grouped if c is not best]
+        cands = [c for c in cands if c[0] not in OPACITY_GROUP or c is best]
     for k, v, z, p in sorted(cands, key=lambda c: -c[1])[:5]:
         slug = k.lower().replace(" ", "_")
         thin = k in CAL.INSUFFICIENT_EVIDENCE
         note = ["evidência insuficiente para este achado no desenvolvimento (poucos positivos): nunca afastar nem confirmar só por este escore"] if thin else []
+        if k in OPACITY_GROUP:
+            note = note + merged_note
         if p is None:
             out.append(Finding(code=f"rx.model.{slug}", label=f"Sugestivo de {PATHO_PT[k]} (escore do modelo)",
                                severity="borderline",
@@ -206,11 +261,16 @@ def _model_findings(img: RXImageAnalysis) -> list[Finding]:
                                severity="borderline",
                                evidence=[f"DenseNet121 (torchxrayvision, 'all'): escore {v:.2f} -> probabilidade calibrada ≈ {p:.0%} (curva isotônica ajustada em dev IU, otimista); sinal auxiliar, nunca laudo"] + note,
                                references=[REF_TXRV], confidence=round(min(0.6, p), 2), origin="model"))
+        elif z == CAL.ZONE_POSSIBLE:
+            out.append(Finding(code=f"rx.model.{slug}", label=f"Possível {PATHO_PT[k]} (probabilidade calibrada ≈ {p:.0%})",
+                               severity="borderline",
+                               evidence=[f"DenseNet121 (torchxrayvision, 'all'): escore {v:.2f} -> probabilidade calibrada ≈ {p:.0%}; acima do corte de alerta (especificidade ≈ 85% em dev IU, otimista) e abaixo do corte 'sugestivo' (≈ 90%); sinal auxiliar, nunca laudo"] + note,
+                               references=[REF_TXRV], confidence=round(min(0.45, p), 2), origin="model"))
         else:
             out.append(Finding(code=f"rx.model_indeterminate.{slug}",
                                label=f"Indeterminado para {PATHO_PT[k]} (probabilidade calibrada ≈ {p:.0%}); o escore não permite sugerir nem afastar o achado",
                                severity="borderline",
-                               evidence=[f"DenseNet121 (torchxrayvision, 'all'): escore {v:.2f} na faixa intermediária entre sensibilidade ≈ 95% e especificidade ≈ 90% em dev; correlacionar clinicamente"] + note,
+                               evidence=[f"DenseNet121 (torchxrayvision, 'all'): escore {v:.2f} na faixa intermediária entre sensibilidade ≈ 95% e o corte de alerta em dev; correlacionar clinicamente"] + note,
                                references=[REF_TXRV], confidence=round(min(0.3, p), 2), origin="model"))
     return out
 

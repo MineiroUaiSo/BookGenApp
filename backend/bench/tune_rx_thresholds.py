@@ -34,6 +34,32 @@ COSTO_SENS_MIN = 0.30
 # TorchXRayVision pathology -> IU study-level target (rx_bench.text_labels names)
 PATHO_TARGET = {"Atelectasis": "atelectasis", "Consolidation": "consolidation", "Pneumonia": "consolidation",
                 "Effusion": "effusion", "Pneumothorax": "pneumothorax", "Cardiomegaly": "cardiomegaly"}
+# TorchXRayVision pathology -> IU raw labels (Record.labels, MeSH-derived) counted as positive. The first six are the
+# same targets as PATHO_TARGET; the others (R6) are proxies, flagged in the calibration file ("rotulo_aproximado").
+IU_RAW_TARGET = {
+    "Atelectasis": ("rx.atelectasis",), "Consolidation": ("rx.consolidation",), "Pneumonia": ("rx.consolidation",),
+    "Effusion": ("rx.pleural_effusion", "rx.costophrenic_blunting"), "Pneumothorax": ("rx.pneumothorax",),
+    "Cardiomegaly": ("rx.cardiomegaly",),
+    "Lung Opacity": ("rx.opacity", "rx.consolidation"), "Infiltration": ("rx.opacity", "rx.consolidation"),
+    "Edema": ("rx.pulmonary_congestion",), "Enlarged Cardiomediastinum": ("rx.cardiomegaly",),
+    "Emphysema": ("rx.hyperinflation",), "Nodule": ("rx.nodule",), "Fracture": ("rx.fracture",),
+    "Hernia": ("rx.hiatal_hernia",),
+}
+PROXY_LABEL = {"Lung Opacity", "Infiltration", "Edema", "Enlarged Cardiomediastinum", "Emphysema"}
+
+
+def is_pos(row: dict, patho: str) -> bool:
+    """IU study positive for a pathology: canonical target in gt_labels (legacy rows) or a mapped raw label."""
+    tgt = PATHO_TARGET.get(patho)
+    if tgt and tgt in (row.get("gt_labels") or []):
+        return True
+    return bool(set(row.get("gt_raw") or []) & set(IU_RAW_TARGET.get(patho, ())))
+
+
+def is_normal(row: dict) -> bool:
+    return "rx.normal" in (row.get("gt_raw") or [])
+
+
 # VinDr-CXR consensus label column -> TorchXRayVision pathology
 VINDR_MAP = {"Cardiomegaly": "Cardiomegaly", "Pleural effusion": "Effusion", "Pneumothorax": "Pneumothorax",
              "Consolidation": "Consolidation", "Atelectasis": "Atelectasis", "Nodule/Mass": "Nodule",
@@ -99,14 +125,13 @@ def _study_scores(rows: list[dict], patho: str) -> list[Optional[float]]:
 
 def iu_samples(rows: list[dict], patho: str) -> tuple[list[bool], list[float]]:
     """Study-level (max over frontal images) score vs IU label; negatives = studies tagged rx.normal."""
-    tgt = PATHO_TARGET[patho]
     rs = [r for r in rows if r.get("ok") and r["mode"] == "model" and r.get("gt_labels") is not None
-          and (tgt in r["gt_labels"] or "rx.normal" in r.get("gt_raw", []))]
+          and (is_pos(r, patho) or is_normal(r))]
     sc = _study_scores(rs, patho)
     ys, ss = [], []
     for r, v in zip(rs, sc):
         if v is not None:
-            ys.append(tgt in r["gt_labels"])
+            ys.append(is_pos(r, patho))
             ss.append(float(v))
     return ys, ss
 
@@ -124,9 +149,9 @@ def costophrenic_validation(rows: list[dict]) -> dict:
             "spec": tn / nneg if nneg else float("nan"), "demoted": bool(npos >= MIN_POS and sens < COSTO_SENS_MIN)}
 
 
-def tune(rows: list[dict], spec: float = 0.90) -> dict:
+def tune(rows: list[dict], spec: float = 0.90, pathologies=None) -> dict:
     thresholds, metrics = {}, {}
-    for patho in PATHO_TARGET:
+    for patho in (pathologies or PATHO_TARGET):
         y, s = iu_samples(rows, patho)
         if sum(y) < MIN_POS or sum(y) == len(y):
             metrics[patho] = {"skipped": f"positivos insuficientes (n={len(y)}, pos={sum(y)})", "threshold": DEFAULT_THR}

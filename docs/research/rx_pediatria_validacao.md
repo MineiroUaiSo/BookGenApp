@@ -2,7 +2,7 @@
 
 Data: 2026-12-16. Uso pessoal e ensino (licenças não comerciais aceitas, registradas por item). Pendência de origem: RETOMADA.md, "(F1) ICT pediátrico exige segmentação ONNX". Hoje o modo pediátrico do app não emite ICT; este documento define como medir se a segmentação frontal já serve em crianças antes de liberar.
 
-**Resumo honesto:** não achei, com o acesso desta sessão, nenhum conjunto aberto de RX pediátrico com máscara de coração e idade. O que existe de verdade é o subconjunto de crianças (< 18 anos) de Montgomery e Shenzhen, que já estavam no disco: **35 imagens frontais (PA), 17 com máscara de coração de referência (Montgomery) e 35 com máscara de pulmão de referência**. Zero lactentes (< 12 meses) e só 10 crianças de 1 a 5 anos. É um conjunto pequeno, útil para um primeiro corte e para achar modos de falha, não para liberar o recurso sozinho (critérios na seção 6).
+**Resumo honesto:** não achei, com o acesso desta sessão, nenhum conjunto aberto de RX pediátrico com máscara de coração e idade. O que existe de verdade é o subconjunto de crianças (< 18 anos) de Montgomery e Shenzhen, que já estavam no disco: **35 imagens frontais (20 PA, 11 AP, 4 sem marcador de incidência; ver §2.1), 17 com máscara de coração de referência (Montgomery, todas PA) e 35 com máscara de pulmão de referência**. Zero lactentes (< 12 meses) e só 10 crianças de 1 a 5 anos. É um conjunto pequeno, útil para um primeiro corte e para achar modos de falha, não para liberar o recurso sozinho (critérios na seção 6).
 
 ## 1. O que foi pesquisado
 
@@ -26,9 +26,9 @@ Nenhum conjunto aberto com rótulos de ICT em crianças foi encontrado. O ICT de
 
 `data/datasets/pediatria_rx/` (87 MB, cota de 3 GB respeitada). Nada novo foi baixado da rede: o subconjunto vem de `montgomery` e `shenzhen` já locais (colector `backend/medlens_data/collectors/pediatria_rx.py`, comandos `build` e `candidates`; usa `Record`/`write_manifest` sem alterá-los). Conteúdo: `images/`, `masks/<id>/` (referência), `candidates/<id>/` (saída do modelo), `overlays/<id>.png`, `manifest.jsonl`, `results.json`.
 
-Campos por registro (`Record.extra`): `age_months` (anos inteiros x 12 = limite inferior; "16mo" = 16), `age_years_completed`, `age_band`, `sex`, `patient_id`, `masks` (caminhos; chaves `left_lung`/`right_lung`/`heart` pelo lado do PACIENTE, direita do paciente = esquerda da imagem; Shenzhen só `lungs`), `mask_origin`, `masks_are_ground_truth`, `origin_source`, `origin_split`, `split_proposed`, `orientation`. Verificação de orientação: o centroide horizontal do coração fica à direita da imagem em 35/35 imagens (esperado em PA sem dextrocardia). Atribuição e licença por item vêm dos manifests de origem (Montgomery: não redistribuir fora do grupo de pesquisa).
+Campos por registro (`Record.extra`): `age_months` (anos inteiros x 12 = limite inferior; "16mo" = 16), `age_years_completed`, `age_band`, `sex`, `patient_id`, `masks` (caminhos; chaves `left_lung`/`right_lung`/`heart` pelo lado do PACIENTE, direita do paciente = esquerda da imagem; Shenzhen só `lungs`), `mask_origin`, `masks_are_ground_truth`, `origin_source`, `origin_split`, `split_proposed`, `orientation`, `view_original`, `view_source`, `view_is_weak_label` (ver §2.1). Verificação de orientação: o centroide horizontal do coração fica à direita da imagem em 35/35 imagens (esperado em PA sem dextrocardia). Atribuição e licença por item vêm dos manifests de origem (Montgomery: não redistribuir fora do grupo de pesquisa).
 
-Contagem (imagens; < 18 anos; todas PA/frontal, normal ou TB):
+Contagem (imagens; < 18 anos; frontais, normal ou TB; incidência na §2.1):
 
 | Faixa | Montgomery (pulmão+coração) | Shenzhen (só pulmão) | Total |
 |---|---|---|---|
@@ -39,6 +39,25 @@ Contagem (imagens; < 18 anos; todas PA/frontal, normal ou TB):
 | **Total** | **17** | **18** | **35** (33 pacientes) |
 
 Por rótulo: 27 normais, 8 TB. Montgomery 0264/0313/0316 (M, 15-16 a, mesma lesão LSE) tratados como um paciente. Excluídos os de 18 anos completos (fora da faixa 0..215 meses do app).
+
+### 2.1 Incidência (AP x PA) corrigida em 2026-12-16
+
+O colector gravou `view="PA"` em todas as 35. Está **errado para 11 do Shenzhen**: a imagem traz marcador gravado "ap" ao lado do "L" no canto superior direito. Conferido a olho em recortes da metade superior de cada uma das 35 imagens; o manifest agora tem `view` corrigido (`AP`/`PA`/`unknown`), o valor antigo em `extra.view_original` e a origem da leitura em `extra.view_source` (`view_is_weak_label=true`: leitura de marcador, não revisada por médico). Montgomery: "PA ERECT" gravado nas 17.
+
+| Faixa | PA | AP | sem marcador (`unknown`) |
+|---|---|---|---|
+| 1 a 5 a | 1 (Montgomery 0060, 4 a) | **9** (Shenzhen, 12 a 36 m) | 0 |
+| 5 a 12 a | 9 (8 Montgomery + CHNCXR_0265) | 2 (CHNCXR_0155, 0313; 5 e 6 a) | 1 (CHNCXR_0368) |
+| 12 a 18 a | 10 (8 Montgomery + CHNCXR_0306, 0598) | 0 | 3 (CHNCXR_0278, 0444, 0607) |
+| **Total** | **20** | **11** | **4** |
+
+AP: CHNCXR_0074, 0075, 0076, 0115, 0155, 0169, 0178, 0228, 0297, 0303, 0313. As 4 sem marcador só têm "R"; escápulas fora dos campos pulmonares sugerem PA, mas ficam `unknown` por não haver marcador.
+
+Consequências:
+- **Toda criança < 4 anos deste conjunto é AP.** Em AP (e em decúbito, comum no lactente) o coração fica mais longe do detector e é ampliado; o ICT aparente sobe (o corte clássico de 0,50 é de PA em adulto). Logo: (a) nenhum ICT dessas imagens pode ser comparado com corte de PA; (b) "coração candidato largo" em 1 a 3 anos (§4) mistura erro do modelo com efeito real da incidência AP.
+- O coração de referência só existe em Montgomery, **todo PA, com 1 único caso < 5 anos (4 a)**. Portanto o efeito AP sobre o ICT **não é mensurável neste conjunto**; o MAE do ICT da §4 vale só para PA >= 4 anos.
+- `age_bands.ap_prior` (< 48 m -> AP) acerta 29/31 contra estes rótulos, mas o limiar foi escolhido nos mesmos dados (ver `repos_rx_pediatria.md` §4).
+- Patch para o colector não voltar a gravar "PA" fixo: `docs/planning/patches/pediatria_view.patch` (não aplicado).
 
 ## 3. Conjunto de referência com máscaras CANDIDATAS (etapa 3)
 
@@ -59,7 +78,7 @@ Dice contra referência (média / pior):
 
 Montgomery: pulmões 0,871; Shenzhen: pulmões 0,791 (crianças pequenas pesam). MAE do ICT (medida pelas máscaras previstas vs. máscaras de referência, Montgomery n=17): 5-12 a 0,016; 12-18 a 0,016; 1-5 a 0,003 (n=1). Ou seja, em escolares e adolescentes a segmentação está próxima da de adultos.
 
-Modo de falha visível (Shenzhen, lactentes e pré-escolares): o pulmão previsto invade o mediastino superior (timo) e o coração candidato fica largo/baixo (exemplo `CHNCXR_0075_0`, 1 ano). Dice de pulmão 0,64 a 0,73 em vários de 1 a 3 anos. Em AP de lactente o ICT pelo método atual não é confiável: não há coração de referência abaixo de 4 anos para provar o contrário.
+Modo de falha visível (Shenzhen, lactentes e pré-escolares): o pulmão previsto invade o mediastino superior (timo) e o coração candidato fica largo/baixo (exemplo `CHNCXR_0075_0`, 1 ano). Dice de pulmão 0,64 a 0,73 em vários de 1 a 3 anos. Em AP de lactente o ICT pelo método atual não é confiável: não há coração de referência abaixo de 4 anos para provar o contrário. As 9 imagens de 1-3 anos são todas AP (§2.1): o "coração largo" é em parte ampliação real da incidência, não só erro de segmentação. Comparação de modelos (PSPNet x CXAS x MedT pediátrico): `docs/research/rx_pediatria_modelos_eval.md`.
 
 ## 5. Divisão dev/teste proposta (por paciente)
 
@@ -93,5 +112,49 @@ Estado hoje contra os critérios: 5-12 e 12-18 a estão perto (Dice coração 0,
 
 - 35 imagens, nenhuma < 12 meses, 10 de 1 a 5 anos; ICT de referência só em 17 (Montgomery, 4 a 17 anos). Montgomery/Shenzhen são pacientes com TB ou normais de adultos jovens e crianças em hospitais da China e dos EUA: pouca variedade de doença cardíaca e nenhuma cardiopatia congênita.
 - Idades em anos inteiros; "meses = anos x 12" é limite inferior.
+- Incidência: 11 AP / 20 PA / 4 sem marcador, lida a olho nos marcadores gravados (rótulo fraco). Todo ICT de referência é de PA; nenhum de AP.
 - Lado dos pulmões do Shenzhen não é confiável (imagens espelhadas); só a união foi usada.
 - Máscaras de coração Brioso 2023 são referência publicada, não revisadas por nós; vale a mesma auditoria visual no overlay.
+
+## 9. Segunda busca (2026-12-16, tarde): mais bases pediátricas
+
+Pedido do dono: "deve haver mais bancos". Havia. Com os hosts novos (Mendeley via espelho, HF/xet, PhysioNet, Europe PMC/S3) o conjunto pediátrico passou de **35 para 2.693 imagens** com faixa etária, **79 delas de lactentes/neonatos (0-1 a)**. Continua **sem nenhuma máscara de coração de referência abaixo de 4 anos**: tudo o que é novo tem só máscaras de MODELO (nossa, CXAS, CheXmask), para revisão médica.
+
+Colector novo (irmão do anterior, sem alterar `Record`/`PoliteSession`): `backend/medlens_data/collectors/pediatria_rx_extra.py` (`nih-select`, `nih-download`, `nih-build`, `kermany-build`, `epmc-harvest`, `epmc-build`, `combined`, `candidates`). Rodar de `backend/`: `python3 -m medlens_data.collectors.pediatria_rx_extra <cmd>`.
+
+### 9.1 Bases encontradas
+
+| Base | Acesso | Licença | N pediátrico | Idade | Anotações | Situação |
+|---|---|---|---|---|---|---|
+| **NIH ChestX-ray14** (Wang 2017) | aberto; box.com bloqueado, baixado do espelho HF `iraqigold/nih-chest-xray-14-flat` (arquivo a arquivo) | NIH CC: sem restrição, citar + agradecer | **5.241 imgs / 1.600 pacientes de 1-17 a** (PA 2.671, AP 2.570); 1-4 a: 288 imgs/197 pac. | anos inteiros por imagem | rótulos NLP (ruidosos), 36 caixas NIH (cardiomegalia 9) | **BAIXADO** 1.731 imgs (todas de 1-4 a + 1 por paciente 5-17 a + todas com caixa), 726 MB, `data/datasets/pediatria_rx_nih/` |
+| **CheXmask 1.0.0** (Gaggion 2024, PhysioNet) | aberto | CC BY 4.0 | máscaras para as 5.241 imgs pediátricas do NIH | — | pulmão D/E + coração do HybridGNet (**modelo treinado em adultos; não é padrão-ouro**), qualidade RCA | **BAIXADO** só as linhas pediátricas (93 MB), via espelho HF `ming0100/chexmask` (mesmo tamanho de arquivo do PhysioNet; o PhysioNet dava 40 kB/s). Convenção conferida: "Left Lung" = esquerda do paciente (direita da imagem) em 1.731/1.731 |
+| **Kermany/Guangzhou** (Cell 2018, Mendeley rscbjbr9sj) | aberto; arquivo do Mendeley atrás de desafio Cloudflare; baixado do espelho HF sem modificação `ahulikal/chest-xray-pneumonia-mirror` | CC BY 4.0 | 5.856 AP (normal/pneumonia bacteriana/viral) | **só da coorte: "1 a 5 anos"**, sem idade por imagem | nenhuma máscara | **BAIXADO** zip 1,2 GB em `raw/`; subconjunto de 818 imgs/803 pacientes (até 150 por classe e split, 1 por paciente) |
+| **Figuras Europe PMC** (relatos de caso OA) | aberto (API EBI + bucket S3 do PMC OA) | CC BY / CC BY 4.0 por artigo (registrado por item) | 109 figuras de tórax (79 de 0-1 a, 62 artigos) | da legenda ("7-day-old", "neonate", "infant"); 22 com idade numérica; título do artigo marcado como "só título" | nenhuma | **BAIXADO** (reuso do coletor europepmc_rx + 500 artigos novos), 36 MB. Figuras recortadas/com setas: só revisão/ensino |
+| Montgomery + Shenzhen (seção 2) | já no disco | ver acima | 35 | anos | pulmão (+ coração Montgomery) | já usado |
+| **VinDr-PCXR / PediCXR** (PhysioNet 1.0.0) | **registro + assinatura do DUA** (Restricted Health Data License 1.5.0; NÃO exige CITI) | restrita | 9.125 estudos, **0 a 10 anos**, hospital pediátrico (Vietnã) | sim (DICOM) | caixas de 36 achados/15 doenças; sem máscara | **é a melhor fonte para 0-1 e 1-5 a**; depende do dono |
+| PadChest (BIMCV, Bustos 2020) | formulário BIMCV (bimcv.cipf.es bloqueado aqui) | CC BY-SA 4.0 (conferir na página) | tem grupo de projeção "pediátrico"; N não publicado | ano de nascimento | rótulos de laudo; CheXmask tem máscaras-modelo para o PadChest (4,6 GB) | não baixado; depende do dono |
+| CHD-CXR (Front Cardiovasc Med 2024) | Kaggle competition `congenital-heart-disease` (kaggle.com bloqueado; exige login e aceitar regras) | ver página Kaggle (artigo CC BY) | 828 DICOM de crianças: CIA, CIV, PCA, normais | **idade removida** | diagnóstico por eco | não baixado; único com cardiopatia congênita |
+| BRAX (PhysioNet) | credenciado + CITI | Credentialed 1.5.0 | majoritariamente adulto (pediatria não verificada) | faixa etária (não verificado) | rótulos | não baixado |
+| RSNA Pneumonia / SIIM-ACR / ChestX-Det | Kaggle ou Zenodo 12723762 (10,7 GB) | CC BY 4.0 (espelho) / Kaggle | subconjuntos do NIH (mesmas crianças) | DICOM | caixas / pneumotórax / 13 achados | redundante com NIH; não baixado |
+| CheXpert, MIMIC-CXR, VinDr-CXR, JSRT, PAX-Ray++ | vários | — | adultos (JSRT: idade só no CLNDAT do site JSRT, não acessado) | — | — | não servem para pediatria |
+| Coleções neonatais (Henderson/Yi/Babyn 777 rx neonatais com cateteres; RSNA RyAI 2020 "100 neonatal radiographs"; Coreia 14.660 neonatais, Jung 2026 doi:10.3389/fped.2026.1673925; 1.491 rx de lactentes para segmentação pulmonar/DBP; Children's National 407+193 com máscara pulmonar) | **não públicas** ou disponibilidade não confirmada (pubs.rsna.org e pmc.ncbi bloqueados aqui) | — | — | — | máscaras pulmonares/cateter | pedir aos autores |
+| TB pediátrica: CAPTURE (~11 mil rx de ~20 estudos), Atlas da The Union (<15 a, ensino), TB Portals, Sakha-TB | pedido ao consórcio / site de ensino / DUA / host bloqueado | — | — | — | — | não baixado |
+| Zenodo 5732746, 18241127/472/541/637; Mendeley p5rm59k7ph, kpg5yz77gj, 2jg8vfdmpm (RSUA), AugCXR; ieee8023 COVID | abertos | CC BY 4.0 | sem idade/pediatria declarada (ieee8023: 0 com idade < 18) | — | RSUA tem máscara (adulto/COVID) | descartados |
+| RSNA Bone Age | aberto | — | mão, não tórax | — | — | só nota |
+
+Contexto da literatura: Hua et al. (medRxiv 2025, PMC12259205) acharam menos de 1-2% de crianças nos dados públicos de imagem; usaram exatamente VinDr-PCXR (0-10 a) como teste pediátrico e NIH/PadChest/CheXpert como adultos. A raridade é real, mas o NIH tem 1.600 crianças com idade e o Guangzhou 5,8 mil pré-escolares.
+
+### 9.2 Conjunto combinado
+
+`data/datasets/pediatria_rx_all/manifest.jsonl` (2.693 linhas; caminhos relativos `../<fonte>/...`; `extra.dataset_dir` diz a pasta). Imagens (pacientes):
+
+| Faixa | Montgomery | Shenzhen | NIH | Kermany | Europe PMC | Total | Coração de referência |
+|---|---|---|---|---|---|---|---|
+| 0-1 a | 0 | 0 | 0 | ? (coorte 1-5 a pode conter < 12 m) | 79 (62) | **79** | 0 |
+| 1-5 a | 1 | 9 | 288 (197) | 818 (803) | 14 (11) | **1.130** | 1 |
+| 5-12 a | 8 | 4 | 607 (599) | — | 11 (8) | **630** | 8 |
+| 12-18 a | 8 | 5 | 836 (816) | — | 5 (4) | **854** | 8 |
+
+Notas: NIH "1 ano" = 12-23 meses (anos inteiros; limite inferior). Kermany entra em 1-5 a só pela coorte (`age_band_basis`). Europe PMC: idade da legenda; quando só o título do artigo tem a idade, `age_months` fica vazio e `age_basis` avisa ("figura pode ser seguimento posterior").
+
+Extra útil para a pendência P-CLIN-1: `data/datasets/pediatria_rx_nih/chexmask_ctr_by_age.json`, ICT por idade e incidência calculado das máscaras CheXmask (MODELO; 4.855 imagens com RCA >= 0,7; "No Finding"). Mediana: 2-6 a ~0,48-0,52 (PA e AP); 7-13 a PA ~0,46-0,48; 15-17 a PA ~0,43-0,44; AP sistematicamente ~0,03-0,09 acima de PA na mesma idade (P90 chega a 0,60-0,65). Não é referência clínica, mas mostra que um limiar adulto de 0,50 marcaria metade das crianças pequenas normais.

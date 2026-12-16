@@ -1,5 +1,6 @@
 import type {
-  AIReport, BodyRegion, ECGAnalysis, IngestResponse, LaudoRX, RXAnalysis, Recon3DResult, StudyInfo,
+  AIReport, BodyRegion, ECGAnalysis, IngestResponse, LaudoRX, RXAnalysis, Recon3DResult, RenderOpts,
+  RxFiltersResponse, StudyInfo,
 } from "../types/api";
 
 import { connectionErrorMessage, resolveApiBase } from "./apiBase";
@@ -72,13 +73,30 @@ export const health = (base = API_BASE) => request(`${base}/health`, undefined, 
 export const listStudies = (base = API_BASE) => request(`${base}/studies`, undefined, base).then(parse<StudyInfo[]>);
 export const getStudy = (id: string, base = API_BASE) => request(`${base}/studies/${id}`, undefined, base).then(parse<StudyInfo>);
 
-export function renderUrl(instanceId: string, wc?: number, ww?: number, base = API_BASE): string {
+/** URL do PNG da instância. Assinatura nova: `renderUrl(id, { filter, strength, sigma, source, wc, ww }, base)`;
+ * a posicional antiga `renderUrl(id, wc, ww, base)` continua válida. */
+export function renderUrl(instanceId: string, opts?: RenderOpts, base?: string): string;
+export function renderUrl(instanceId: string, wc?: number, ww?: number, base?: string): string;
+export function renderUrl(
+  instanceId: string, a?: number | RenderOpts, b?: number | string, c?: string,
+): string {
+  let o: RenderOpts, base: string;
+  if (typeof a === "object" && a !== null) { o = a; base = typeof b === "string" ? b : API_BASE; }
+  else { o = { wc: a, ww: typeof b === "number" ? b : undefined }; base = c ?? API_BASE; }
   const q = new URLSearchParams();
-  if (wc != null) q.set("wc", String(wc));
-  if (ww != null) q.set("ww", String(ww));
+  if (o.wc != null) q.set("wc", String(o.wc));
+  if (o.ww != null) q.set("ww", String(o.ww));
+  if (o.filter) q.set("filter", o.filter);
+  if (o.strength != null) q.set("strength", String(o.strength));
+  if (o.sigma != null) q.set("sigma", String(o.sigma));
+  if (o.source) q.set("source", o.source);
   const s = q.toString();
   return `${base}/instances/${instanceId}/render.png${s ? `?${s}` : ""}`;
 }
+
+/** Especificação dos filtros de realce (o frontend tem fallback local idêntico em features/rx/filters.ts). */
+export const listRxFilters = (base = API_BASE) =>
+  request(`${base}/rx/filters`, undefined, base).then(parse<RxFiltersResponse>);
 
 export const analyzeECG = (
   studyId: string, ai: boolean,

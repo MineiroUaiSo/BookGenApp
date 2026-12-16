@@ -16,7 +16,9 @@ import numpy as np
 
 ZONE_NOT_SUGGESTED = "nao_sugerido"
 ZONE_INDETERMINATE = "indeterminado"
+ZONE_POSSIBLE = "possivel"          # R6: alert grade below 'sugestivo' (cut at spec_possible, ~0.85 vs rx.normal on dev)
 ZONE_SUGGESTIVE = "sugestivo"
+ALERT_ZONES = (ZONE_POSSIBLE, ZONE_SUGGESTIVE)
 
 _PATH = Path(os.environ.get("MEDLENS_RX_CALIBRATION",
                             Path(__file__).resolve().parents[2] / "bench" / "tuning" / "rx_calibration.json"))
@@ -52,7 +54,8 @@ def calibrated_probability(pathology: str, score: float) -> Optional[float]:
 
 
 def zone(pathology: str, score: float) -> Optional[str]:
-    """'nao_sugerido' (below raw_low/p_low, sens ~95% on dev) | 'indeterminado' | 'sugestivo' (>= raw_high/p_high, spec 90% on dev).
+    """'nao_sugerido' (below raw_low/p_low, sens ~95% on dev) | 'indeterminado' | 'possivel' (>= raw_possible, spec
+    ~85% on dev; only when the file has that cut) | 'sugestivo' (>= raw_high/p_high, spec 90% on dev).
 
     None when there is no calibration for the pathology."""
     e = _entry(pathology)
@@ -62,6 +65,9 @@ def zone(pathology: str, score: float) -> Optional[str]:
     # raw score at raw_low/raw_high; the raw cut avoids ambiguity on the flat steps of the isotonic curve.
     if score >= e["raw_high"]:
         return ZONE_SUGGESTIVE
+    rp = e.get("raw_possible")
+    if rp is not None and rp < e["raw_high"] and score >= rp:
+        return ZONE_POSSIBLE
     if score >= e["raw_low"]:
         return ZONE_INDETERMINATE
     return ZONE_NOT_SUGGESTED

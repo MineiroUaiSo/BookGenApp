@@ -23,11 +23,13 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from bench.rx_bench import auc_ci  # noqa: E402
-from bench.tune_rx_thresholds import MIN_AUC_LO, MIN_POS, PATHO_TARGET, _study_scores, threshold_for_specificity  # noqa: E402
+from bench.rx_bench import auc_ci, wilson  # noqa: E402
+from bench.tune_rx_thresholds import (IU_RAW_TARGET, MIN_AUC_LO, MIN_POS, PATHO_TARGET, PROXY_LABEL,  # noqa: E402
+                                      _study_scores, is_normal, is_pos, threshold_for_specificity)
 
 DEFAULT_OUT = HERE / "tuning" / "rx_calibration.json"
 ECE_TARGET = 0.05
+SPEC_POSSIBLE = 0.85     # R6: "possível" alert cut (spec vs rx.normal); "sugestivo" stays at spec_high (0.90)
 
 
 def pav(x, y) -> tuple[list[float], list[float]]:
@@ -94,11 +96,21 @@ def patient_folds(groups, k: int = 5, seed: int = 0) -> np.ndarray:
     return np.array([fold_of[g] for g in groups])
 
 
-def cv_predict(y, s, groups, k: int = 5, seed: int = 0) -> np.ndarray:
-    """Out-of-fold calibrated probabilities (curve fitted on the other folds)."""
+def study_folds(groups, k: int = 5) -> np.ndarray:
+    """Deterministic fold per study/patient: sha1(group) % k (same as bench.rx_round2.cv_fold)."""
+    import hashlib
+    return np.array([int(hashlib.sha1(str(g).encode()).hexdigest(), 16) % k for g in np.asarray(groups)])
+
+
+def _folds(groups, k: int, seed) -> np.ndarray:
+    return study_folds(groups, k) if seed is None else patient_folds(groups, k, seed)
+
+
+def cv_predict(y, s, groups, k: int = 5, seed: Optional[int] = 0) -> np.ndarray:
+    """Out-of-fold calibrated probabilities (curve fitted on the other folds). seed=None -> sha1 study folds."""
     y = np.asarray(y, float)
     s = np.asarray(s, float)
-    folds = patient_folds(groups, k, seed)
+    folds = _folds(groups, k, seed)
     out = np.empty(len(y))
     for f in range(k):
         te, tr = folds == f, folds != f
@@ -128,7 +140,7 @@ def _boot_ci(fn, groups, n_boot: int, seed: int) -> tuple[float, float]:
     return float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
 
 
-def cv_metrics(y, s, groups, k: int = 5, seed: int = 0, n_boot: int = 500) -> dict:
+def cv_metrics(y, s, groups, k: int = 5, seed: Optional[int] = 0, n_boot: int = 500) -> dict:
     y = np.asarray(y, float)
     s = np.asarray(s, float)
     p = cv_predict(y, s, groups, k, seed)
@@ -136,21 +148,20 @@ def cv_metrics(y, s, groups, k: int = 5, seed: int = 0, n_boot: int = 500) -> di
     for name, fn in (("ece", ece10), ("brier", brier)):
         raw, cal = fn(y, s), fn(y, p)
         out[name] = {
-            "raw": raw, "raw_ci": list(_boot_ci(lambda i: fn(y[i], s[i]), groups, n_boot, seed + 1)),
-            "cal": cal, "cal_ci": list(_boot_ci(lambda i: fn(y[i], p[i]), groups, n_boot, seed + 1)),
+            "raw": raw, "raw_ci": list(_boot_ci(lambda i: fn(y[i], s[i]), groups, n_boot, (seed or 0) + 1)),
+            "cal": cal, "cal_ci": list(_boot_ci(lambda i: fn(y[i], p[i]), groups, n_boot, (seed or 0) + 1)),
         }
     return out
 
 
 def samples(rows: list[dict], patho: str) -> tuple[list[bool], list[float], list[str]]:
     """Study-level (max over images) score vs IU label; negatives = rx.normal studies; plus patient id per study."""
-    tgt = PATHO_TARGET[patho]
     rs = [r for r in rows if r.get("ok") and r["mode"] == "model" and r.get("gt_labels") is not None
-          and (tgt in r["gt_labels"] or "rx.normal" in r.get("gt_raw", []))]
+          and (is_pos(r, patho) or is_normal(r))]
     ys, ss, gs = [], [], []
     for r, v in zip(rs, _study_scores(rs, patho)):
         if v is not None:
-            ys.append(tgt in r["gt_labels"]); ss.append(float(v)); gs.append(patient_of(r["id"]))
+            ys.append(is_pos(r, patho)); ss.append(float(v)); gs.append(patient_of(r["id"]))
     return ys, ss, gs
 
 
@@ -161,10 +172,52 @@ def raw_low_for_sensitivity(y, s, sens: float = 0.95) -> float:
     return math.floor(pos[k] * 1000 + 1e-9) / 1000
 
 
-def calibrate(rows: list[dict], k: int = 5, seed: int = 0, spec: float = 0.90, sens: float = 0.95,
-              n_boot: int = 500) -> dict:
+def cuts(y, s, spec: float, sens: float, spec_possible: Optional[float]) -> tuple[float, Optional[float], float]:
+    """(raw_low, raw_possible, raw_high) with raw_low <= raw_possible <= raw_high."""
+    raw_high = threshold_for_specificity(y, s, spec)
+    raw_low = min(raw_low_for_sensitivity(y, s, sens), raw_high)
+    raw_pos = None
+    if spec_possible is not None:
+        raw_pos = min(max(threshold_for_specificity(y, s, spec_possible), raw_low), raw_high)
+    return raw_low, raw_pos, raw_high
+
+
+def cv_zones(y, s, groups, k: int = 5, seed: Optional[int] = None, spec: float = 0.90, sens: float = 0.95,
+             spec_possible: Optional[float] = SPEC_POSSIBLE) -> dict:
+    """Out-of-fold operating points: cuts fitted on k-1 folds, applied to the held-out fold, pooled.
+    Returns sens/spec (Wilson 95% CI) of 'possível ou mais' and of 'sugestivo', and positives in 'não sugerido'."""
+    y = np.asarray(y, bool)
+    s = np.asarray(s, float)
+    folds = _folds(groups, k, seed)
+    zone = np.full(len(y), "", dtype=object)
+    for f in range(k):
+        te, tr = folds == f, folds != f
+        if not te.any() or y[tr].sum() == 0 or (~y[tr]).sum() == 0:
+            continue
+        lo, po, hi = cuts(y[tr], s[tr], spec, sens, spec_possible)
+        st = s[te]
+        z = np.where(st >= hi, "sugestivo", np.where(st >= (po if po is not None else hi), "possivel",
+                                                     np.where(st >= lo, "indeterminado", "nao_sugerido")))
+        zone[te] = z
+    ok = zone != ""
+    y, zone = y[ok], zone[ok]
+    out = {"n": int(ok.sum()), "pos": int(y.sum())}
+    for name, sel in (("possivel_ou_mais", np.isin(zone, ["possivel", "sugestivo"])), ("sugestivo", zone == "sugestivo")):
+        tp, fn = int((y & sel).sum()), int((y & ~sel).sum())
+        tn, fp = int((~y & ~sel).sum()), int((~y & sel).sum())
+        out[name] = {"sens": tp / max(1, tp + fn), "sens_ci": list(wilson(tp, tp + fn)),
+                     "spec": tn / max(1, tn + fp), "spec_ci": list(wilson(tn, tn + fp)), "tp": tp, "fp": fp}
+    ns = int((y & (zone == "nao_sugerido")).sum())
+    out["pos_em_nao_sugerido"] = {"k": ns, "frac": ns / max(1, int(y.sum())), "ci": list(wilson(ns, int(y.sum())))}
+    out["neg_zonas"] = {z: int(((~y) & (zone == z)).sum()) for z in ("nao_sugerido", "indeterminado", "possivel", "sugestivo")}
+    return out
+
+
+def calibrate(rows: list[dict], k: int = 5, seed: Optional[int] = 0, spec: float = 0.90, sens: float = 0.95,
+              n_boot: int = 500, spec_possible: Optional[float] = None, pathologies=None) -> dict:
+    """spec_possible=None keeps the legacy 3-zone file (no 'possível' cut); R6 passes SPEC_POSSIBLE."""
     curves, summary = {}, {}
-    for patho in PATHO_TARGET:
+    for patho in (pathologies or PATHO_TARGET):
         y, s, g = samples(rows, patho)
         npos = int(sum(y))
         info: dict = {"n": len(y), "pos": npos, "patients": len(set(g))}
@@ -179,12 +232,14 @@ def calibrate(rows: list[dict], k: int = 5, seed: int = 0, spec: float = 0.90, s
             summary[patho] = info
             continue
         info["cv"] = cv_metrics(y, s, g, k, seed, n_boot)
+        info["cv_zones"] = cv_zones(y, s, g, k, seed, spec, sens, spec_possible)
         xs, ys = pav(s, np.asarray(y, float))
-        raw_high = threshold_for_specificity(y, s, spec)
-        raw_low = min(raw_low_for_sensitivity(y, s, sens), raw_high)
+        raw_low, raw_pos, raw_high = cuts(y, s, spec, sens, spec_possible)
         info["raw_low"], info["raw_high"] = raw_low, raw_high
         info["p_low"] = float(apply_curve(xs, ys, raw_low))
         info["p_high"] = float(apply_curve(xs, ys, raw_high))
+        if raw_pos is not None:
+            info["raw_possible"], info["p_possible"] = raw_pos, float(apply_curve(xs, ys, raw_pos))
         info["ece_meets_target"] = bool(info["cv"]["ece"]["cal"] <= ECE_TARGET)
         summary[patho] = info
         curves[patho] = {"x": [round(v, 4) for v in xs], "y": [round(v, 4) for v in ys]}
@@ -195,10 +250,15 @@ def calibrate(rows: list[dict], k: int = 5, seed: int = 0, spec: float = 0.90, s
                               "p_low": round(i["p_low"], 4), "p_high": round(i["p_high"], 4),
                               "n": i["n"], "pos": i["pos"], "cv_ece_raw": round(i["cv"]["ece"]["raw"], 4),
                               "cv_ece_cal": round(i["cv"]["ece"]["cal"], 4)}
-    return {"version": 1, "method": "isotonic (PAV), interpolação linear entre pontos, clip fora do intervalo",
+        if "raw_possible" in i:
+            pathologies[patho].update(raw_possible=i["raw_possible"], p_possible=round(i["p_possible"], 4))
+        if patho in PROXY_LABEL:
+            pathologies[patho]["rotulo_aproximado"] = "rótulo IU aproximado: " + ", ".join(IU_RAW_TARGET[patho])
+    return {"version": 2 if spec_possible is not None else 1, "method": "isotonic (PAV), interpolação linear entre pontos, clip fora do intervalo",
             "dev_source": "iu_xray DEV (vazamento: TorchXRayVision 'all' treinou em OpenI=IU; negativos = só rx.normal; "
                           "prevalência inflada). Teste externo: pendente (credencial).",
-            "cv": f"{k} folds por paciente, semente {seed}", "spec_high": spec, "sens_low": sens,
+            "cv": (f"{k} folds por estudo (sha1 do estudo % {k})" if seed is None else f"{k} folds por paciente, semente {seed}"),
+            "spec_high": spec, "sens_low": sens, **({"spec_possible": spec_possible} if spec_possible is not None else {}),
             "pathologies": pathologies}, summary
 
 

@@ -43,3 +43,14 @@ Diretório compartilhado: `/Users/macbook/medlens/data/datasets` (`MEDLENS_DATAS
 
 ### Splits congelados
 `backend/bench/splits.json` + `backend/bench/splits.py`: LUDB 1-160 dev / 161-200 teste; PTB-XL strat_fold 1-8 dev / 9-10 teste (queimado); QTDB teste externo; IU somente dev (vazamento com TorchXRayVision); JSRT/Montgomery/Shenzhen por hash do paciente (70% dev); PAX-Ray++ só split test oficial. Guarda de CI (cobre também `bench/tuning/rx_thresholds.json` da trilha E): `tests/test_no_test_leak.py` (ids de teste proibidos em `backend/bench/tuning/*.json`).
+
+### Pediatria (RX de tórax < 18 a) — 2026-12-16
+Detalhes, licenças e pendências do dono: `docs/research/rx_pediatria_validacao.md` (seções 2 e 9). Collectors `pediatria_rx` e `pediatria_rx_extra`.
+
+| Fonte | Registros | Tamanho | Licença | Comando |
+|---|---|---|---|---|
+| pediatria_rx (Montgomery+Shenzhen < 18 a) | 35 | 87 MB | NLM / CC BY / CC BY-NC-SA | `pediatria_rx build` |
+| pediatria_rx_nih (NIH ChestX-ray14 1-17 a, espelho HF) + CheXmask pediátrico | 1.731 (de 5.241) | 726 MB | NIH sem restrição (citar); CheXmask CC BY 4.0 | `pediatria_rx_extra nih-select/nih-download/nih-build` |
+| pediatria_rx_kermany (Guangzhou 1-5 a, espelho HF) | 818 (zip completo em raw/) | 1,4 GB | CC BY 4.0 | `pediatria_rx_extra kermany-build` |
+| pediatria_rx_epmc (figuras Europe PMC, idade na legenda) | 109 | 36 MB | CC BY por artigo | `pediatria_rx_extra epmc-harvest/epmc-build` |
+| pediatria_rx_all (combinado) | 2.693 | só manifest | por item | `pediatria_rx_extra combined` |

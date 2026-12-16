@@ -250,3 +250,24 @@ export interface JobStatus {
   message?: string | null;
   result_url?: string | null;
 }
+
+// ---------------- Filtros de realce (GET /rx/filters; render.png?filter=&source=) — espelho de app/rx/filters.py
+export type RxFilterId =
+  | "none" | "clahe" | "unsharp" | "edges" | "gradient" | "log" | "sobel" | "invert" | "bone" | "soft";
+export type RxFilterParamName = "strength" | "sigma";
+export interface RxFilterParam { label: string; min: number; max: number; default: number; step: number }
+export interface RxFilterSpec {
+  id: RxFilterId;
+  label: string;
+  /** dica pt-BR (tooltip): o que o realce ajuda a ver — nunca promete detecção */
+  hint: string;
+  params: Partial<Record<RxFilterParamName, RxFilterParam>>;
+}
+export interface RxFiltersResponse { filters: RxFilterSpec[]; aviso: string }
+/** `analysis` = imagem normalizada pela análise (alinhada às máscaras); `original` = arquivo enviado. */
+export type RenderSource = "original" | "analysis";
+export interface RenderOpts {
+  wc?: number; ww?: number;
+  filter?: RxFilterId; strength?: number; sigma?: number;
+  source?: RenderSource;
+}

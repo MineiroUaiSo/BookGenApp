@@ -3,6 +3,7 @@ import type { RXImageAnalysis, Structure } from "../../types/api";
 import { renderUrl } from "../../api/client";
 import { centroid, cutoutMask, maskLayerPlan, pointInPolygon, tintMask } from "./maskUtils";
 import { labelBox, placeLabel, type Bounds } from "./labelLayout";
+import type { ActiveFilter } from "./filters";
 
 export interface PaneProps {
   image: RXImageAnalysis;
@@ -17,6 +18,8 @@ export interface PaneProps {
   highlightMeas: string | null;
   wl: { wc: number; ww: number } | null;
   apiBase: string;
+  /** realce visual (render.png?filter=&source=analysis): troca só o <img>; máscaras/medidas intocadas */
+  filter?: ActiveFilter | null;
 }
 
 const MEAS_COLOR = "#ffd400";
@@ -225,10 +228,24 @@ export default function ViewerPane(p: PaneProps) {
     }
   }, [image, layers, s, tx, ty, size.w, size.h, p.hidden, p.opacity, p.outlines, p.labels, p.measurements, p.hoverKey, p.highlightMeas]);
 
-  const src = useMemo(
-    () => (p.wl ? renderUrl(image.instance_id, p.wl.wc, p.wl.ww, p.apiBase) : `data:image/png;base64,${image.image_png_b64}`),
-    [p.wl, image.instance_id, image.image_png_b64, p.apiBase],
+  const original = `data:image/png;base64,${image.image_png_b64}`;
+  const fid = p.filter && p.filter.id !== "none" ? p.filter : null;
+  const target = useMemo(
+    () => (fid
+      // filtro age sobre a imagem NORMALIZADA pela análise (a mesma das máscaras) → legenda continua alinhada
+      ? renderUrl(image.instance_id, { filter: fid.id, strength: fid.strength, sigma: fid.sigma, source: "analysis" },
+        p.apiBase)
+      : p.wl ? renderUrl(image.instance_id, p.wl.wc, p.wl.ww, p.apiBase) : original),
+    [fid?.id, fid?.strength, fid?.sigma, p.wl, image.instance_id, original, p.apiBase],
   );
+  // mantém a imagem anterior enquanto a nova carrega; em erro, volta ao original com aviso
+  const [shownSrc, setShownSrc] = useState(target);
+  const [failed, setFailed] = useState<string | null>(null);
+  useEffect(() => { if (target.startsWith("data:")) setShownSrc(target); }, [target]);
+  useEffect(() => { if (target !== failed) setFailed(null); }, [target]);
+  const effTarget = failed === target ? original : target;
+  const pending = effTarget !== shownSrc && !effTarget.startsWith("data:") ? effTarget : null;
+  const src = failed === target ? original : shownSrc;
 
   return (
     <div className="viewport no-print" ref={boxRef} tabIndex={0} role="application"
@@ -238,13 +255,24 @@ export default function ViewerPane(p: PaneProps) {
       onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp}
       onPointerLeave={() => p.onHover(null)} onKeyDown={onKey}>
       <span className="view-label">{p.label}</span>
+      {failed && (
+        <span role="status" className="filter-error" style={{
+          position: "absolute", left: ".5rem", bottom: ".5rem", zIndex: 2, background: "rgba(0,0,0,.75)",
+          color: "#fff", padding: ".2rem .5rem", borderRadius: 4, fontSize: ".8rem", maxWidth: "calc(100% - 1rem)",
+        }}>Não foi possível aplicar o filtro (analise o estudo de novo ou verifique a conexão); exibindo a imagem original.</span>
+      )}
       <div className="zoom-ctl">
         <button type="button" aria-label="Aumentar zoom" onClick={() => zoomAt(1.25, size.w / 2, size.h / 2)}>+</button>
         <button type="button" aria-label="Diminuir zoom" onClick={() => zoomAt(1 / 1.25, size.w / 2, size.h / 2)}>−</button>
         <button type="button" aria-label="Reiniciar zoom" onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }}>⟲</button>
       </div>
       <div className="stage" style={{ width: image.width, height: image.height, transform: `translate(${tx}px, ${ty}px) scale(${s})` }}>
-        <img src={src} alt={`Radiografia ${p.label}`} draggable={false} />
+        <img src={src} alt={`Radiografia ${p.label}`} draggable={false} data-role="base" />
+        {pending && (
+          <img key={pending} src={pending} alt="" aria-hidden="true" draggable={false} data-role="pending"
+            style={{ opacity: 0 }} onLoad={() => setShownSrc(pending)}
+            onError={() => { setFailed(pending); setShownSrc(original); }} />
+        )}
         <canvas ref={canvasRef} width={image.width} height={image.height} aria-hidden="true" />
       </div>
     </div>

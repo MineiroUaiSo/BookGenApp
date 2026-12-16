@@ -1,0 +1,17 @@
+--- a/backend/bench/splits.json
++++ b/backend/bench/splits.json
+@@ -3,6 +3,14 @@
+   "frozen": "2026-11-24",
+   "policy": "Splits are per patient/record and FROZEN. Thresholds/rules may be tuned ONLY on 'dev'. 'test' ids must never appear in bench/tuning/*.json (enforced by tests/test_no_test_leak.py). Run a test split at most once at the end of a track and report it separately.",
+   "sources": {
++    "europepmc_rx": {
++      "modality": "RX",
++      "method": "patient_hash",
++      "id_regex": "PMC\\d+_[A-Za-z0-9_.-]+",
++      "dev_pct": 70,
++      "patient_key_regex": "^(PMC\\d+)",
++      "note": "Europe PMC open-access case-report figures (captions = WEAK labels). One article = one 'patient' key (PMCID): md5(PMCID) % 100 < 70 -> dev. Test part = weak external check of the RX alerts, descriptive only, never used to fit anything (lote B R6). Lote D may use dev for region rules."
++    },
+     "ludb": {
+       "modality": "ECG",
+       "method": "id_range",

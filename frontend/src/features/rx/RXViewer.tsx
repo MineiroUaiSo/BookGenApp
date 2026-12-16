@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import type { BodyRegion, RXAnalysis, RXImageAnalysis, RXView } from "../../types/api";
+import type { BodyRegion, RXAnalysis, RXImageAnalysis, RXView, RxFilterId, RxFilterSpec } from "../../types/api";
+import { listRxFilters } from "../../api/client";
 import ReliabilityAlert, { isLowReliability } from "../../components/ReliabilityAlert";
 import Legend from "./Legend";
 import ViewerPane from "./ViewerPane";
+import { LOCAL_RX_FILTERS, RX_FILTER_AVISO, sliderParam, validSpecs, type ActiveFilter } from "./filters";
 
 const VIEW_LABEL: Record<RXView, string> = { PA: "PA", AP: "AP", LATERAL: "Perfil", OTHER: "Outra" };
 
@@ -55,6 +57,35 @@ export default function RXViewer({ analysis, apiBase, dicom = false, onRegionCon
   const [wlOn, setWlOn] = useState(false);
   const [wl, setWl] = useState({ wc: 2048, ww: 4096 });
   const [wlCommitted, setWlCommitted] = useState<{ wc: number; ww: number } | null>(null);
+  // filtros de realce visual (só o <img> muda; máscaras, rótulos e medidas ficam por cima, intocados)
+  const [specs, setSpecs] = useState<RxFilterSpec[]>(LOCAL_RX_FILTERS);
+  const [filterId, setFilterId] = useState<RxFilterId>("none");
+  const [paramVal, setParamVal] = useState<number | null>(null);
+  const [filterCommitted, setFilterCommitted] = useState<ActiveFilter | null>(null);
+  const spec = specs.find((f) => f.id === filterId) ?? specs[0];
+  const pname = sliderParam(spec);
+  const pspec = pname ? spec.params[pname] : undefined;
+
+  useEffect(() => {
+    let alive = true;
+    listRxFilters(apiBase).then((r) => { const v = validSpecs(r); if (alive && v) setSpecs(v); }).catch(() => { /* fallback local */ });
+    return () => { alive = false; };
+  }, [apiBase]);
+
+  useEffect(() => {
+    if (filterId === "none") { setFilterCommitted(null); return; }
+    const next: ActiveFilter = { id: filterId, ...(pname && paramVal != null ? { [pname]: paramVal } : {}) };
+    // troca de filtro aplica na hora; arrastar o slider espera 250 ms (como a janela/nível)
+    const t = setTimeout(() => setFilterCommitted(next), filterCommitted?.id === filterId ? 250 : 0);
+    return () => clearTimeout(t);
+  }, [filterId, paramVal, pname]);
+
+  const chooseFilter = (id: RxFilterId) => {
+    setFilterId(id);
+    const sp = specs.find((f) => f.id === id);
+    const pn = sliderParam(sp);
+    setParamVal(pn && sp ? sp.params[pn]!.default : null);
+  };
 
   useEffect(() => {
     if (!wlOn) { setWlCommitted(null); return; }
@@ -98,7 +129,8 @@ export default function RXViewer({ analysis, apiBase, dicom = false, onRegionCon
         {shown.map((img) => (
           <ViewerPane key={img.instance_id} image={img} label={imageLabel(img, images.indexOf(img))}
             hidden={hidden} opacity={opacity} outlines={outlines} labels={labels} measurements={showMeas}
-            hoverKey={hoverKey} onHover={setHoverKey} highlightMeas={hlMeas} wl={wlCommitted} apiBase={apiBase} />
+            hoverKey={hoverKey} onHover={setHoverKey} highlightMeas={hlMeas} wl={wlCommitted} apiBase={apiBase}
+            filter={filterCommitted} />
         ))}
       </div>
       <p className="hint no-print">Roda do mouse ou botões +/− para zoom; arraste para mover.</p>
@@ -114,6 +146,28 @@ export default function RXViewer({ analysis, apiBase, dicom = false, onRegionCon
         {dicom && (
           <label><input type="checkbox" checked={wlOn} onChange={(e) => setWlOn(e.target.checked)} /> Janela/nível (DICOM)</label>
         )}
+      </div>
+      <div className="viewer-tools no-print rx-filters" role="group" aria-label="Filtros de realce">
+        <label style={{ minHeight: 44 }}>Filtros
+          <select value={filterId} onChange={(e) => chooseFilter(e.target.value as RxFilterId)}
+            aria-label="Filtros" aria-describedby="rx-filter-hint" title={spec.hint} style={{ minHeight: 44 }}>
+            {specs.map((f) => <option key={f.id} value={f.id} title={f.hint}>{f.label}</option>)}
+          </select>
+        </label>
+        {pspec && paramVal != null && (
+          <label style={{ minHeight: 44 }}>Intensidade ({pspec.label.toLowerCase()}) {paramVal.toLocaleString("pt-BR")}
+            <input type="range" min={pspec.min} max={pspec.max} step={pspec.step} value={paramVal}
+              onChange={(e) => setParamVal(Number(e.target.value))} aria-label="Intensidade do filtro"
+              style={{ minHeight: 44 }} />
+          </label>
+        )}
+        {filterId !== "none" && (
+          <button className="btn small" style={{ minHeight: 44, minWidth: 44 }} onClick={() => chooseFilter("none")}>Original</button>
+        )}
+        <p id="rx-filter-hint" className="hint" style={{ flexBasis: "100%", margin: 0 }}>
+          {filterId !== "none" ? `${spec.hint}. ` : ""}{RX_FILTER_AVISO}
+          {filterId !== "none" && dicom && wlOn ? " Com filtro ativo a janela/nível não se aplica (o filtro usa a imagem da análise)." : ""}
+        </p>
       </div>
       {dicom && wlOn && (
         <div className="viewer-tools no-print">
