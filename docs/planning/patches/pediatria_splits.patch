@@ -1,0 +1,19 @@
+diff --git a/backend/bench/splits.json b/backend/bench/splits.json
+index 3f70fcb..166db3d 100644
+--- a/backend/bench/splits.json
++++ b/backend/bench/splits.json
+@@ -82,6 +82,14 @@
+       "id_regex": "codetest-\\d{4}",
+       "test": "all",
+       "note": "CODE-test (Ribeiro 2020, 827 patients): FINAL external test, never used for tuning; run once with --i-know-this-is-the-final-external-test (marker data/bench/ecg/code_test.RUN). Prepared, not run."
++    },
++    "pediatria_rx": {
++      "modality": "RX",
++      "method": "patient_hash",
++      "id_regex": "(?:MCUCXR|CHNCXR)_\\d{4}_[01]",
++      "dev_pct": 70,
++      "patient_key_regex": "^((?:MCUCXR|CHNCXR)_\\d{4})",
++      "note": "Pediatric (<18 y) subset of Montgomery+Shenzhen (data/datasets/pediatria_rx). Same ids and same patient key as the montgomery/shenzhen entries => identical dev/test bucket (no new leakage). Evaluation-only set: 'test' ids (9 of 35) must never enter bench/tuning/*.json. MCUCXR_0264/0313/0316 are probably ONE patient: treat as test only if all three are test (see manifest extra.split_proposed)."
+     }
+   },
+   "lists": {
