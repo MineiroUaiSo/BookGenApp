@@ -5,6 +5,7 @@ Para cada TC (TotalSegmentator v2, CC BY 4.0; ver fetch.py), um caso por vez:
   2. condições de entrada:
        ideal        - máscaras ideais em todas as estruturas, nas duas incidências (pulmões D/E separados no perfil);
        ideal_real   - ideais, mas o perfil como um leitor veria: pulmões fundidos em `lung_field`, sem costelas;
+       pipeline_pa  - PA do pipeline real + perfil ideal_real (isola o erro da PA do erro do perfil);
        pipeline     - nosso pipeline 2D real (app.rx.analyze_image) sobre os DRR, com DICOM sintético
                       (ViewPosition PA/LL, BodyPartExamined CHEST, PixelSpacing = voxel/UPSAMPLE);
   3. métodos: hull (app.recon3d.reconstruct, sem a flag) e template (proto_adapter.reconstruct_template);
@@ -37,7 +38,7 @@ from bench.recon3d_gt.drr import EVAL_KEYS, Case, load_case
 from bench.recon3d_gt.metrics import all_metrics, overlap, shift_to_centroid
 
 DATA = Path(__file__).resolve().parents[3] / "data" / "bench" / "recon3d_gt"
-CONDITIONS = ("ideal", "ideal_real", "pipeline")
+CONDITIONS = ("ideal", "ideal_real", "pipeline_pa", "pipeline")
 METHODS = ("hull", "template")
 LUNGS = ("right_lung", "left_lung")
 
@@ -204,6 +205,9 @@ def run_case(cid: str, out_f, done: set, save_vol: bool):
         timing = {}
         if cond == "pipeline":
             F, L, timing = pipeline_inputs(case, cache)
+        elif cond == "pipeline_pa":
+            F, _, timing = pipeline_inputs(case, cache)
+            _, L = ideal_inputs(case, realistic=True)
         else:
             F, L = ideal_inputs(case, realistic=(cond == "ideal_real"))
         inputs = {"pa": sorted(s.key for s in F.structures if s.mask_png_b64),

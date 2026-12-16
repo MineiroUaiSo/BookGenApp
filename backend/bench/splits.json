@@ -96,6 +96,13 @@
       "method": "dev_only",
       "id_regex": "paxray_trainval:[\\w.-]+",
       "note": "PAX-Ray++ (Zenodo 23627483): volumes with metadata.csv split == 'train_val' (official patient-level partition; the official TEST partition is rx_masks_other). TRAIN/VAL-ONLY source used by notebooks MedLens_RX_01/02. train/val are derived INSIDE it by md5('val|'+patient_key) % 100 < 15 (train_rx.datasets.inner_split), patient_key from metadata.csv. Ids are namespaced 'paxray_trainval:<stem>' because the bare ids (<volume>_frontal|_lateral) also match the rx_masks_other id_regex (test: all). CC BY-NC 4.0, non-commercial."
+    },
+    "totalseg_recon3d_gt": {
+      "modality": "RX",
+      "method": "external_test",
+      "id_regex": "totalseg:s\\d{4}",
+      "test": "all",
+      "note": "C4 (plano_fable_rx_r6): 16 TCs do TotalSegmentator v2 (CC BY 4.0; espelho HF YongchengYAO/TotalSegmentator-CT-Lite, Zenodo 10047292), splits oficiais test, com pulmões completos + coração/aorta/traqueia/esterno. DRR PA+perfil sintéticos para medir o recon3d contra rótulos 3D (bench/recon3d_gt). Nunca usar para ajustar recon3d; ids namespaced totalseg:<image_id>; casos listados em data/bench/recon3d_gt/selection.json."
     }
   },
   "lists": {
