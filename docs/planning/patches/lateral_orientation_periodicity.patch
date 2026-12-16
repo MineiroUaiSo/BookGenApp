@@ -1,0 +1,73 @@
+diff --git a/backend/app/rx/seg_heuristic.py b/backend/app/rx/seg_heuristic.py
+index df24edf..0da1ec0 100644
+--- a/backend/app/rx/seg_heuristic.py
++++ b/backend/app/rx/seg_heuristic.py
+@@ -424,6 +424,43 @@ def _lateral_templates(s: np.ndarray, lung: np.ndarray, t: float, posterior: str
+     return res
+ 
+ 
++def _vertical_periodicity(s: np.ndarray, r0: int, r1: int, x0: int, x1: int) -> float:
++    """Strength (0..1) of a periodic vertical intensity pattern in s[r0:r1, x0:x1] at vertebral
++    spacing (~3-16 % of the strip height), from the autocorrelation of the detrended row profile.
++    The strip is split into 3 columns and the best is kept (the spine occupies only part of it)."""
++    if x1 - x0 < 4 or r1 - r0 < 40:
++        return 0.0
++    from scipy.ndimage import uniform_filter1d
++    best = 0.0
++    edges = np.linspace(x0, x1, 4).astype(int)
++    for a, b in zip(edges[:-1], edges[1:]):
++        if b - a < 2:
++            continue
++        prof = s[r0:r1 + 1, a:b].astype(float).mean(1)
++        n = len(prof)
++        prof = prof - uniform_filter1d(prof, max(3, n // 6))
++        prof = prof - prof.mean()
++        den = float((prof ** 2).sum())
++        if den <= 1e-9:
++            continue
++        ac = np.correlate(prof, prof, "full")[n - 1:] / den
++        lo, hi = max(3, int(0.03 * n)), max(8, int(0.16 * n))
++        if hi >= n:
++            continue
++        # true periodicity: after the first zero crossing the autocorrelation rises to a peak
++        zc = np.nonzero(ac[1:hi + 1] < 0)[0]
++        if not len(zc):
++            continue
++        start = max(lo, int(zc[0]) + 1)
++        seg = ac[start:hi + 1]
++        if len(seg) < 3:
++            continue
++        k = int(np.argmax(seg))
++        if 0 < k < len(seg) - 1:
++            best = max(best, float(seg[k]))
++    return best
++
++
+ def segment_chest_lateral(s: np.ndarray, posterior: Optional[str] = None,
+                           lung_hint: Optional[np.ndarray] = None) -> Optional[dict[str, np.ndarray]]:
+     """posterior in {'left','right'} (image side of the spine) if known from DICOM tags.
+@@ -447,7 +484,23 @@ def segment_chest_lateral(s: np.ndarray, posterior: Optional[str] = None,
+         rstrip = s[r0:r1 + 1, c1 + 1:min(W, c1 + 1 + sw)]
+         lm = lstrip.mean() if lstrip.size else 0.0
+         rm = rstrip.mean() if rstrip.size else 0.0
+-        posterior = "left" if lm > rm else "right"
++        # Primary cue: vertebral periodicity (stacked vertebral bodies/discs give a periodic vertical
++        # profile); brightness alone is fooled by a raised humerus or soft tissue on the anterior side.
++        # Scan the whole width (lung rows) for the column band with the strongest vertebral
++        # periodicity; the spine is posterior. The lung mask can be partial, so don't rely on
++        # strips glued to its bbox. Fall back to brightness only when periodicity is ambiguous.
++        cw = max(8, int(0.08 * W))
++        cols = list(range(0, max(1, W - cw), max(4, cw // 2)))
++        # The spine is curved (kyphosis/lordosis): use 3 overlapping row bands and keep the best.
++        Hh = s.shape[0]
++        bands = [(int(a * Hh), int(b * Hh)) for a, b in ((0.12, 0.52), (0.30, 0.70), (0.48, 0.88))]
++        per = [max(_vertical_periodicity(s, ra, rb, x, x + cw) for ra, rb in bands) for x in cols]
++        k = int(np.argmax(per)) if per else 0
++        cx_lung = 0.5 * (c0 + c1)
++        if per and per[k] >= 0.35 and sorted(per)[-1] - np.median(per) > 0.15:
++            posterior = "left" if (cols[k] + cw / 2) < cx_lung else "right"
++        else:
++            posterior = "left" if lm > rm else "right"
+     post_sign = -1 if posterior == "left" else 1       # direction towards posterior
+     out: dict[str, np.ndarray] = {"lung_field": lung}
+     out["_posterior"] = np.array([0 if posterior == "left" else 1])
