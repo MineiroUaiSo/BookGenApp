@@ -345,3 +345,9 @@ Patches para o orquestrador (arquivos compartilhados; **não aplicados**):
 Dados (git-ignorados): `data/bench/rx_round2/iu_xray.*.jsonl` + `npz/` (cache completo), `scores_iu_xray.*.jsonl`,
 `scores_europepmc_rx.*.jsonl`, `tuning_new/` (saída do `calib --write`).
 
+
+## Suíte
+
+`cd backend && python -m pytest -o addopts="" -q` (suíte completa, com as bandas do ICT aprovadas como padrão e o ramo
+pediátrico): **1705 passed, 16 skipped, 1 xfailed** (13 min). Os 7 testes de redação do ICT (ficha/laudo/descrição)
+foram atualizados para as bandas aprovadas ("não confirma nem afasta", intervalo, corte 0,55 em PA / 0,60 em AP).

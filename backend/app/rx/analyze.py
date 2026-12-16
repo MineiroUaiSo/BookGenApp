@@ -1,6 +1,7 @@
 """Orchestrates view detection, segmentation (model -> heuristic fallback), measurements."""
 from __future__ import annotations
 
+import os
 from typing import Any, Optional
 
 import numpy as np
@@ -265,8 +266,12 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
                         else "heurística clássica (limiar/morfologia/ridge) — baixa confiança")
             if info["source"] == "heurística" or view is None:
                 pass
-            # AP/PA hint without tag: scapulae over lung fields suggest AP
-            if origin == "model" and V.view_from_tags(ds) is None:
+            # AP/PA hint without tag: scapulae over lung fields suggest AP. R6 (lote B4): OFF by default — on IU dev
+            # (all PA by protocol) it called AP in more than 10% of rx.normal studies (trilha_r6_B_log.md), which
+            # demotes cardiomegaly to 'borderline'; without a tag the view stays "frontal (PA assumida)" (view.py).
+            # MEDLENS_RX_AP_SCAPULA=1 restores it for experiments.
+            if (origin == "model" and V.view_from_tags(ds) is None
+                    and os.environ.get("MEDLENS_RX_AP_SCAPULA", "0") == "1"):
                 sc = masks.get("left_scapula", np.zeros_like(s, bool)) | masks.get("right_scapula", np.zeros_like(s, bool))
                 lungs_u = masks["left_lung"] | masks["right_lung"]
                 if sc.sum() > 0 and (sc & lungs_u).sum() / sc.sum() > 0.30:
@@ -364,6 +369,9 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
 
     quality["incidência"] = (f"{view.value} ({'tag DICOM' if V.view_from_tags(ds) else 'estimada'})"
                              if view != RXView.OTHER else "indeterminada")
+    if declared_view is not None and declared_view == view:
+        # R6 lote B: marca a incidência declarada pelo médico; findings.ctr_assessment só avalia ICT pediátrico com PA declarada
+        quality["incidência"] = f"{view.value} (declarada)"
     quality["segmentação"] = seg_desc
     quality["texto queimado"] = burned.summary()
     if notes:
