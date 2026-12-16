@@ -79,6 +79,16 @@ def _copy(src: Path, dst: Path):
     shutil.copyfile(src, dst)
 
 
+def _shenzhen_views() -> dict[str, str]:
+    """Incidence read by eye from the burned-in 'ap'/'pa' marker (weak labels, backend/proto/ped_view_weak_labels.json).
+    Unlisted Shenzhen images have no marker -> 'unknown'. Montgomery always carries 'PA ERECT'."""
+    p = REPO / "backend" / "proto" / "ped_view_weak_labels.json"
+    if not p.exists():
+        return {}
+    wl = json.loads(p.read_text())
+    return {**{i: "AP" for i in wl.get("AP", [])}, **{i: "PA" for i in wl.get("PA_shenzhen", [])}}
+
+
 def build() -> list[Record]:
     sys.path.insert(0, str(BACKEND))
     from bench.splits import split_of
@@ -110,6 +120,7 @@ def build() -> list[Record]:
                    "age_note": "NLM gives whole years; age_months = years*12 (lower bound)"}))
     # --- Shenzhen
     rd = _shenzhen_readings()
+    views = _shenzhen_views()
     for l in (DATA_ROOT / "shenzhen" / "manifest.jsonl").open():
         r = json.loads(l)
         months, sex = _shenzhen_age(rd.get(r["id"], ""))
@@ -125,7 +136,7 @@ def build() -> list[Record]:
         _copy(DATA_ROOT / "shenzhen" / r["path"], OUT / "images" / f"{rid}.png")
         recs.append(Record(
             id=rid, source=SRC, modality="RX", kind="image", path=f"images/{rid}.png", url=r["url"],
-            license=r["license"], attribution=r["attribution"], caption="", labels=r["labels"], view="PA",
+            license=r["license"], attribution=r["attribution"], caption="", labels=r["labels"], view=views.get(r["id"], "unknown"),
             group=rid,
             extra={"origin_source": "shenzhen", "age_months": months, "age_years_completed": months // 12,
                    "age_band": band_of(months), "sex": sex, "reading": rd.get(r["id"], "").strip()[:160],

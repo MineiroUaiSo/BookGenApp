@@ -82,6 +82,20 @@
       "id_regex": "codetest-\\d{4}",
       "test": "all",
       "note": "CODE-test (Ribeiro 2020, 827 patients): FINAL external test, never used for tuning; run once with --i-know-this-is-the-final-external-test (marker data/bench/ecg/code_test.RUN). Prepared, not run."
+    },
+    "pediatria_rx": {
+      "modality": "RX",
+      "method": "patient_hash",
+      "id_regex": "(?:MCUCXR|CHNCXR)_\\d{4}_[01]",
+      "dev_pct": 70,
+      "patient_key_regex": "^((?:MCUCXR|CHNCXR)_\\d{4})",
+      "note": "Pediatric (<18 y) subset of Montgomery+Shenzhen (data/datasets/pediatria_rx). Same ids and same patient key as the montgomery/shenzhen entries => identical dev/test bucket (no new leakage). Evaluation-only set: 'test' ids (9 of 35) must never enter bench/tuning/*.json. MCUCXR_0264/0313/0316 are probably ONE patient: treat as test only if all three are test (see manifest extra.split_proposed)."
+    },
+    "paxray_trainval": {
+      "modality": "RX",
+      "method": "dev_only",
+      "id_regex": "paxray_trainval:[\\w.-]+",
+      "note": "PAX-Ray++ (Zenodo 23627483): volumes with metadata.csv split == 'train_val' (official patient-level partition; the official TEST partition is rx_masks_other). TRAIN/VAL-ONLY source used by notebooks MedLens_RX_01/02. train/val are derived INSIDE it by md5('val|'+patient_key) % 100 < 15 (train_rx.datasets.inner_split), patient_key from metadata.csv. Ids are namespaced 'paxray_trainval:<stem>' because the bare ids (<volume>_frontal|_lateral) also match the rx_masks_other id_regex (test: all). CC BY-NC 4.0, non-commercial."
     }
   },
   "lists": {
