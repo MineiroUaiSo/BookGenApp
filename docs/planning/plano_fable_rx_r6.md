@@ -438,3 +438,8 @@ de base; ressalva de estilo (laudo IU ≠ nosso laudo; usar F1 por rótulo). Ind
   antes de qualquer uso. Um `.npz` de teste de fumaça ficou em `data/bench/rx_round2/npz/` (git-ignorado).
 - Nenhum código de aplicação alterado. Processo de terceiros em execução ao escrever: `python -m bench.rx_bench
   --source iu --limit 80 --workers 3 --models on` (cache `data/bench/rx/iu.jsonl`).
+
+## Decisões do dono (2026-12-16)
+1. **Licenças não comerciais aceitas**: o MedLens é de **uso pessoal e ensino**. Pesos/derivados treinados em PAX-Ray++ (CC BY-NC), Shenzhen (CC BY-NC-SA), IU (CC BY-NC-ND, só avaliação) e destilados do CXAS (uso de pesquisa) podem ser usados nesse escopo. Cada `.onnx` leva model card com as licenças herdadas; qualquer uso comercial exige revisão.
+2. **Faixa cinzenta do ICT (0,47–0,53)**: definir com base em pesquisa bibliográfica (trilha de pesquisa em andamento → `docs/research/ict_faixa_cinzenta.md`).
+3. **Validação pediátrica**: autorizado montar conjunto de validação pediátrico (trilha em andamento → `docs/research/rx_pediatria_validacao.md`); o modo pediátrico continua bloqueado para segmentação/ICT até a avaliação.
