@@ -122,17 +122,122 @@ def _lung_centroid(scene, keys=None):
     return np.average(np.asarray(cs), axis=0, weights=np.asarray(ws))
 
 
+_HYB_SCALE_RANGE = (0.35, 1.6)   # fator por eixo (hull/template) aceitável; fora disso a aorta do template é descartada
+_PED_SCALE_RANGE = (0.8, 1.25)   # pediatria (age_months < 216): só confia no template se a escala já é ~adulta
+_HYB_MARGIN_MM = 12.0            # tolerância de topo (traqueia) e base (diafragma) do portão
+
+
+def _lung_bounds(scene):
+    ms = [g for k, g in scene.geometry.items() if _is_lung(k) and len(g.vertices)]
+    if not ms:
+        return None
+    v = np.vstack([g.vertices for g in ms])
+    return np.vstack([v.min(0), v.max(0)])
+
+
+def _clip_below(mesh, y_min: float):
+    """Corta a malha no nível y = y_min (eixo y = cranial) e mantém o que está acima (diafragma). Sem shapely: os
+    vértices abaixo do plano são projetados nele, as faces degeneradas somem e a borda resultante é tampada com um
+    leque (fica fechada e com volume). Devolve None se nada sobra."""
+    if mesh.bounds[0][1] >= y_min:
+        return mesh
+    if mesh.bounds[1][1] <= y_min + 1.0:
+        return None
+    v = mesh.vertices.copy()
+    v[:, 1] = np.maximum(v[:, 1], y_min)
+    m = trimesh.Trimesh(v, mesh.faces.copy(), process=False)
+    tri = v[m.faces]
+    area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+    m = trimesh.Trimesh(v, m.faces[area > 1e-6], process=False)
+    m.merge_vertices()
+    m.remove_unreferenced_vertices()
+    if len(m.faces) == 0:
+        return None
+    try:
+        e = np.sort(m.edges, axis=1)
+        uniq, inv, cnt = np.unique(e, axis=0, return_inverse=True, return_counts=True)
+        once = np.where(cnt[inv.ravel()] == 1)[0]          # arestas de borda (índices em m.edges)
+        edges = m.edges[once]
+        if len(edges):
+            on_plane = np.unique(edges.ravel())
+            c = m.vertices[on_plane].mean(0)
+            ci = len(m.vertices)
+            caps = np.column_stack([edges[:, 1], edges[:, 0], np.full(len(edges), ci)])
+            m = trimesh.Trimesh(np.vstack([m.vertices, c]), np.vstack([m.faces, caps]), process=False)
+            if m.is_watertight and m.volume < 0:
+                m.invert()
+    except Exception:
+        pass   # fica aberta
+    return m
+
+
+def _template_scale(sc_h, sc_t):
+    """Escala anisotrópica (x, y, z) = extensão dos pulmões do hull / extensão dos pulmões do template; None se faltar."""
+    bh, bt = _lung_bounds(sc_h), _lung_bounds(sc_t)
+    if bh is None or bt is None:
+        return None
+    eh, et = bh[1] - bh[0], bt[1] - bt[0]
+    if (et <= 1e-6).any():
+        return None
+    return eh / et
+
+
+def _aorta_plausible(g, sc_h, scale, age_months=None) -> Optional[str]:
+    """Portão de sanidade da aorta do template. Devolve None se plausível, senão o motivo (cai no hull).
+    - pediatria (age_months < 216): exige escala do template ~adulta (_PED_SCALE_RANGE);
+    - escala por eixo fora de _HYB_SCALE_RANGE;
+    - centro x da aorta longe da linha média (coluna do hull, ou centro dos pulmões) > 20% da largura dos pulmões;
+    - topo da aorta acima do topo da traqueia (ou, sem traqueia, dos pulmões) + margem;
+    - base abaixo da base dos pulmões (diafragma) + margem, ou aorta curta demais (< 30% da altura dos pulmões)."""
+    lb = _lung_bounds(sc_h)
+    if lb is None or g is None or len(g.vertices) == 0:
+        return "sem pulmões/aorta"
+    if age_months is not None and age_months < 216:
+        lo, hi = _PED_SCALE_RANGE
+        if scale is None or not ((scale >= lo) & (scale <= hi)).all():
+            return "paciente pediátrico e escala do template fora do adulto"
+    if scale is not None and not ((scale >= _HYB_SCALE_RANGE[0]) & (scale <= _HYB_SCALE_RANGE[1])).all():
+        return "escala do template fora da faixa"
+    bb = g.bounds
+    width = lb[1][0] - lb[0][0]
+    sp = sc_h.geometry.get("spine")
+    xmid = (sp.bounds[0][0] + sp.bounds[1][0]) / 2 if sp is not None and len(sp.vertices) else (lb[0][0] + lb[1][0]) / 2
+    if abs((bb[0][0] + bb[1][0]) / 2 - xmid) > 0.20 * width:
+        return "aorta longe da linha média"
+    tr = sc_h.geometry.get("trachea")
+    top = tr.bounds[1][1] if tr is not None and len(tr.vertices) else lb[1][1]
+    if bb[1][1] > top + _HYB_MARGIN_MM:
+        return "aorta acima do topo da traqueia"
+    if bb[0][1] < lb[0][1] - _HYB_MARGIN_MM:
+        return "aorta abaixo dos pulmões"
+    if (bb[1][1] - bb[0][1]) < 0.30 * (lb[1][1] - lb[0][1]):
+        return "aorta curta demais após o corte"
+    return None
+
+
 def _apply_template_parts(scene, out: list, frontal: RXImageAnalysis, lateral: RXImageAnalysis, keys: list[str]) -> list[str]:
-    """Troca, na cena do hull, as malhas `keys` pelas do template BodyParts3D, transladadas para que o centróide
-    dos pulmões do template coincida com o do hull (mesma âncora da bancada C4b). Levanta exceção se algo falhar
-    (o chamador cai no hull puro)."""
+    """Troca, na cena do hull, as malhas `keys` pelas do template BodyParts3D. Cada malha é (1) escalada de forma
+    anisotrópica pela razão das extensões dos pulmões (hull / template) em torno do centróide dos pulmões do template,
+    (2) transladada para o centróide dos pulmões do hull (em x, para a linha média da coluna) e (3) a aorta é cortada no nível do diafragma (ponto mais baixo
+    dos pulmões do hull; descendente/abdominal não entram). Aorta que não passa no portão de sanidade
+    (`_aorta_plausible`) fica com a do hull. Levanta exceção se algo falhar (o chamador cai no hull puro)."""
     from .proto_adapter import reconstruct_template
     glb_t, meshes_t, _ = reconstruct_template(frontal, lateral)
     sc_t = trimesh.load(io.BytesIO(glb_t), file_type="glb", force="scene")
     c_h, c_t = _lung_centroid(scene), _lung_centroid(sc_t)
     if c_h is None or c_t is None:
         return []
-    shift = c_h - c_t
+    scale = _template_scale(scene, sc_t)
+    # x: ancora na linha média da coluna (se as duas cenas têm coluna), não no centróide dos pulmões (assimétrico)
+    sp_h, sp_t = scene.geometry.get("spine"), sc_t.geometry.get("spine")
+    if sp_h is not None and sp_t is not None and len(sp_h.vertices) and len(sp_t.vertices):
+        c_h = c_h.copy(); c_t = c_t.copy()
+        c_h[0] = (sp_h.bounds[0][0] + sp_h.bounds[1][0]) / 2
+        c_t[0] = (sp_t.bounds[0][0] + sp_t.bounds[1][0]) / 2
+    lb = _lung_bounds(scene)
+    age = getattr(frontal, "age_months", None)
+    if age is None:
+        age = getattr(lateral, "age_months", None)
     done = []
     for k in keys:
         g = sc_t.geometry.get(k)
@@ -140,7 +245,16 @@ def _apply_template_parts(scene, out: list, frontal: RXImageAnalysis, lateral: R
             continue
         mt = next((m for m in meshes_t if m.key == k), None)
         g = g.copy()
-        g.apply_translation(shift)
+        if scale is not None:
+            g.apply_translation(-c_t)
+            g.apply_scale(scale)
+            g.apply_translation(c_h)
+        else:
+            g.apply_translation(c_h - c_t)
+        if k == "aorta":
+            g = _clip_below(g, float(lb[0][1])) if lb is not None else g
+            if g is None or _aorta_plausible(g, scene, scale, age) is not None:
+                continue   # fica a aorta do hull
         old = scene.geometry.get(k)
         idx = next((i for i, m in enumerate(out) if m.key == k), None)
         if old is not None:
@@ -152,7 +266,7 @@ def _apply_template_parts(scene, out: list, frontal: RXImageAnalysis, lateral: R
             o = out[idx]
             out[idx] = o.model_copy(update={"label": o.label + _HYBRID_LABEL_NOTE, "volume_ml": round(vol_ml, 1)})
         elif mt is not None:
-            out.append(mt.model_copy(update={"label": mt.label + _HYBRID_LABEL_NOTE}))
+            out.append(mt.model_copy(update={"label": mt.label + _HYBRID_LABEL_NOTE, "volume_ml": round(vol_ml, 1)}))
         done.append({"aorta": "aorta", "spine": "coluna"}.get(k, k))
     return done
 

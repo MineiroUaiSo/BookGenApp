@@ -313,7 +313,7 @@ def _fake_template(shift=(7.0, 3.0, -5.0), with_aorta=True):
                 sc.add_geometry(m, node_name=k, geom_name=k)
         meshes = []
         if with_aorta:
-            a = trimesh.creation.cylinder(radius=8, height=120)
+            a = trimesh.creation.cylinder(radius=8, height=120, transform=trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0]))
             a.apply_translation(np.array(shift) + np.array([0.0, 30.0, 0.0]))
             sc.add_geometry(a, node_name="aorta", geom_name="aorta")
             from app.schemas import Recon3DMesh
@@ -355,7 +355,7 @@ def test_hibrido_troca_aorta_pelo_template_alinhado_aos_pulmoes(monkeypatch):
     assert set(sc.geometry) == set(sc_h.geometry)
     # aorta virou o cilindro do template, alinhado: o deslocamento do template (shift) foi desfeito
     ao = sc.geometry["aorta"]
-    assert abs(ao.bounds[1][2] - ao.bounds[0][2] - 120) < 3     # o cilindro do template (eixo z) veio intacto
+    assert abs(ao.bounds[1][1] - ao.bounds[0][1] - 120) < 3     # o cilindro do template (eixo y) veio intacto
     ch = np.average([g.center_mass for k, g in sc_h.geometry.items() if "lung" in k], axis=0)
     assert np.allclose(ao.center_mass, [0.0, 30.0, 0.0], atol=1)  # shift do template desfeito
     # pulmões idênticos ao hull
@@ -416,3 +416,106 @@ def test_hibrido_sem_npz_nao_quebra(monkeypatch, tmp_path):
     monkeypatch.setenv("MEDLENS_RECON3D_HYBRID", "aorta")
     f, l = _aorta_synthetic()
     assert "Híbrido" not in reconstruct(f, l)[2]
+
+
+# ---------------------------------------------------------------- híbrido: escala, corte no diafragma e portão de sanidade
+def _box(lo, hi):
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+    m = trimesh.creation.box(extents=hi - lo)
+    m.apply_translation((lo + hi) / 2)
+    return m
+
+
+def _scene(**boxes):
+    sc = trimesh.Scene()
+    for k, (lo, hi) in boxes.items():
+        sc.add_geometry(_box(lo, hi), node_name=k, geom_name=k)
+    return sc
+
+
+def test_escala_do_template_e_anisotropica_pela_razao_dos_pulmoes():
+    from app.recon3d import _template_scale
+    hull = _scene(left_lung=((0, 0, 0), (100, 200, 60)), right_lung=((-100, 0, 0), (0, 200, 60)))
+    tpl = _scene(left_lung=((0, 0, 0), (200, 400, 60)), right_lung=((-200, 0, 0), (0, 400, 60)))
+    assert np.allclose(_template_scale(hull, tpl), [0.5, 0.5, 1.0])
+    assert _template_scale(hull, trimesh.Scene()) is None
+
+
+def test_corte_no_diafragma_remove_o_que_esta_abaixo_e_fecha_a_malha():
+    from app.recon3d import _clip_below
+    cyl = trimesh.creation.cylinder(radius=8, height=400, transform=trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0]))  # eixo y, -200..200
+    c = _clip_below(cyl, 0.0)
+    assert c.bounds[0][1] >= -1e-6 and abs(c.bounds[1][1] - 200) < 1e-6
+    assert c.is_volume and abs(c.volume - np.pi * 64 * 200) / (np.pi * 64 * 200) < 0.05
+    assert _clip_below(cyl, 500.0) is None
+    assert _clip_below(cyl, -500.0) is cyl
+
+
+def _ctx():
+    hull = _scene(left_lung=((0, 0, 0), (100, 200, 60)), right_lung=((-100, 0, 0), (0, 200, 60)),
+                  spine=((-10, -20, -40), (10, 260, -10)), trachea=((-8, 150, 0), (8, 240, 20)))
+    return hull, np.ones(3)
+
+
+def test_portao_aceita_aorta_plausivel_e_rejeita_as_implausiveis():
+    from app.recon3d import _aorta_plausible
+    hull, sc1 = _ctx()
+    assert _aorta_plausible(_box((-5, 10, 0), (30, 190, 40)), hull, sc1) is None
+    assert "linha média" in _aorta_plausible(_box((60, 10, 0), (95, 190, 40)), hull, sc1)
+    assert "traqueia" in _aorta_plausible(_box((-5, 10, 0), (30, 300, 40)), hull, sc1)
+    assert "abaixo" in _aorta_plausible(_box((-5, -200, 0), (30, 190, 40)), hull, sc1)
+    assert "curta" in _aorta_plausible(_box((-5, 10, 0), (30, 40, 40)), hull, sc1)
+    assert "escala" in _aorta_plausible(_box((-5, 10, 0), (30, 190, 40)), hull, np.array([1.0, 0.2, 1.0]))
+
+
+def test_portao_pediatrico_exige_escala_adulta():
+    from app.recon3d import _aorta_plausible
+    hull, sc1 = _ctx()
+    ao = _box((-5, 10, 0), (30, 190, 40))
+    assert "pediátrico" in _aorta_plausible(ao, hull, np.array([0.6, 0.6, 0.6]), age_months=96)
+    assert _aorta_plausible(ao, hull, sc1, age_months=96) is None      # escala ~adulta passa
+    assert _aorta_plausible(ao, hull, np.array([0.6, 0.6, 0.6]), age_months=240) is None  # adulto: só a faixa geral
+
+
+def _fake_big_template(aorta_box, scale=1.0):
+    def _fn(f, l):
+        base = reconstruct_hull_scene(f, l)
+        sc = trimesh.Scene()
+        for k, g in base.geometry.items():
+            if "lung" in k:
+                m = g.copy()
+                m.apply_scale(scale)
+                sc.add_geometry(m, node_name=k, geom_name=k)
+        sc.add_geometry(_box(*aorta_box), node_name="aorta", geom_name="aorta")
+        from app.schemas import Recon3DMesh
+        return sc.export(file_type="glb"), [Recon3DMesh(key="aorta", label="Aorta", color="#cc0000", volume_ml=1.0)], "t"
+    return _fn
+
+
+def test_hibrido_corta_aorta_no_diafragma_no_app(monkeypatch):
+    from app.recon3d import proto_adapter
+    f, l = _aorta_synthetic()
+    lb = reconstruct_hull_scene(f, l)
+    lung_lo = min(g.bounds[0][1] for k, g in lb.geometry.items() if "lung" in k)
+    c = np.mean([g.center_mass for k, g in lb.geometry.items() if "lung" in k], axis=0)
+    # aorta do template desce 300 mm abaixo dos pulmões (descendente/abdominal)
+    box = (c + [-8, -300, -8], c + [8, 80, 8])
+    monkeypatch.setenv("MEDLENS_RECON3D_HYBRID", "aorta")
+    monkeypatch.setattr(proto_adapter, "reconstruct_template", _fake_big_template(box))
+    glb, out, method = reconstruct(f, l)
+    ao = trimesh.load(io.BytesIO(glb), file_type="glb", force="scene").geometry["aorta"]
+    assert "Híbrido: aorta" in method
+    assert ao.bounds[0][1] >= lung_lo - 1e-3
+
+
+def test_hibrido_aorta_implausivel_cai_no_hull(monkeypatch):
+    from app.recon3d import proto_adapter
+    f, l = _aorta_synthetic()
+    ref = reconstruct(f, l)                                           # hull puro
+    c = np.mean([g.center_mass for k, g in reconstruct_hull_scene(f, l).geometry.items() if "lung" in k], axis=0)
+    box = (c + [400, -10, -8], c + [420, 60, 8])                       # muito fora da linha média
+    monkeypatch.setenv("MEDLENS_RECON3D_HYBRID", "aorta")
+    monkeypatch.setattr(proto_adapter, "reconstruct_template", _fake_big_template(box))
+    glb, out, method = reconstruct(f, l)
+    assert "Híbrido" not in method
+    assert [m.model_dump() for m in out] == [m.model_dump() for m in ref[1]]
