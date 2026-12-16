@@ -220,8 +220,10 @@ das frontais `rx.normal` do IU; (2) **"não avaliável" automático não foi lig
 49 de 75 imagens de cardiomegalia viravam "não avaliável" (o ICT sumiria justamente onde importa); o ramo existe em
 `assess_ctr` mas nenhum gatilho o usa. Textos: nunca "normal" nem "exclui" ("não confirma nem afasta aumento da
 silhueta cardíaca", isento no léxico). Pediatria: `findings` lê `age_months` por `getattr` (o campo em `schemas.py` e os
-ganchos de `analyze.py` ficam com o integrador); "PA declarada" = `img.view_declared` (se o integrador criar) ou
-`quality["incidência"]` com "tag DICOM". `age_bands.py` (protótipo da trilha pediátrica) não foi alterado nem usado:
+ganchos de `analyze.py` ficam com o integrador); "PA declarada" = `img.view_declared` (se existir) ou
+`quality["incidência"]` com "tag DICOM" ou "declarada". O commit do integrador (0f5ca8a) recebe `declared_view` em
+`analyze_image` mas não o grava na análise: sem o patch `B_analyze_declared_view.patch` (marca "PA (declarada)" quando a
+incidência declarada coincide com a usada), PNG pediátrico com PA declarada sai como "ICT não avaliado". `age_bands.py` (protótipo da trilha pediátrica) não foi alterado nem usado:
 as bandas pediátricas vêm do documento de pesquisa, como pedido.
 
 Medida (IU dev, estudos completos do cache; "antes_R5" = regra até hoje reexpressa só como linha de base):
@@ -325,7 +327,7 @@ Código (lote B, exclusivos ou permitidos pelo plano):
   (zonas de alerta sustentam a menção; cardiomegalia sustentada por ICT > 0,55), `backend/app/rx/laudo_validate.py`
   (constantes 0,45/0,55/0,60/0,02 e limites do intervalo do ICT têm lastro), `backend/app/rx/descricao_ia.py` (regra
   (4) do prompt com bandas/intervalo, sem "exclui"), `backend/app/llm/validate.py` (`_ctr_cardiomegaly`: > 0,55).
-- Testes: `backend/tests/test_rx_findings_r6.py` (novo, 17 testes: zona possível, grupo de opacidade, bandas PA/AP,
+- Testes: `backend/tests/test_rx_findings_r6.py` (novo, 17 testes (+1 caso de PA declarada): zona possível, grupo de opacidade, bandas PA/AP,
   intervalo/alargamento, pediatria, ficha/laudo, claim_check, regras geométricas, folds B0); `test_rx_calibration.py`
   (pneumotórax só com ≥ 20 positivos; `raw_low ≤ raw_possible ≤ raw_high`); `test_rx_findings_ict.py` e
   `test_rx_ict_incerteza.py` atualizados para as bandas aprovadas (0,55 → limítrofe; "não confirma nem afasta").
@@ -335,6 +337,8 @@ Patches para o orquestrador (arquivos compartilhados; **não aplicados**):
   Aplica limpo no `splits.json` atual; insere no início de `sources` para não colidir com `G_splits_paxray_trainval.patch`.
   Atenção: `pediatria_extra_splits.patch` registra uma fonte `dev_only` com `id_regex` `PMC\d+_…` que casa os mesmos ids;
   o scanner de vazamento continua fail-closed (um id PMC que caia em "teste" aqui é acusado).
+- `docs/planning/patches/B_analyze_declared_view.patch` — grava "PA (declarada)" em `quality["incidência"]` quando
+  `declared_view` (pediatria) coincide com a incidência usada; necessário para o ICT pediátrico ≥ 60 meses sair.
 - `docs/planning/patches/B_analyze_ap_scapula_off.patch` — desliga por padrão a heurística "escápulas sobre os pulmões →
   AP" em `analyze.py` (religável com `MEDLENS_RX_AP_SCAPULA=1`); motivo na seção B4.
 

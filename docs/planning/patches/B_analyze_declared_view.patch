@@ -1,0 +1,12 @@
+--- a/backend/app/rx/analyze.py
++++ b/backend/app/rx/analyze.py
+@@ -359,6 +359,9 @@
+ 
+     quality["incidência"] = (f"{view.value} ({'tag DICOM' if V.view_from_tags(ds) else 'estimada'})"
+                              if view != RXView.OTHER else "indeterminada")
++    if declared_view is not None and declared_view == view:
++        # R6 lote B: marca a incidência declarada pelo médico; findings.ctr_assessment só avalia ICT pediátrico com PA declarada
++        quality["incidência"] = f"{view.value} (declarada)"
+     quality["segmentação"] = seg_desc
+     quality["texto queimado"] = burned.summary()
+     if notes:

@@ -99,6 +99,11 @@ def test_pediatric_ctr_only_from_60_months_and_declared_pa(calib):
     assert g.severity == "borderline" and any("requires_physician_validation" in e for e in g.evidence)
     assert not _ped(0.47, 80)                                                   # < 0,50 aos 5-8 anos
     assert "rx.cardiothoracic_ratio_borderline" in _ped(0.47, 150)              # > 8 anos: bandas de adulto PA
+    r = _row(ctr=0.52)
+    r["quality"] = {"incidência": "PA (declarada)"}                            # patch B_analyze_declared_view
+    ns = E.image_ns(r)
+    ns.age_months = 80
+    assert "rx.cardiothoracic_ratio_borderline" in {f.code for f in F.study_findings([ns])}
 
 
 def test_ficha_laudo_show_interval_and_band():

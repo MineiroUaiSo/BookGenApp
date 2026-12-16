@@ -153,6 +153,11 @@ def _frase_fato(x) -> tuple[str, Nivel]:
     rotulo = _ROTULO.get(x.chave, x.chave)
     if x.chave == "ict":
         t, nv = _ict_clausula(x)
+        if x.nivel == Nivel.NAO_AVALIADO and t.startswith("a silhueta"):
+            return "Silhueta cardíaca não medida com confiança (segmentação de baixa confiabilidade).", Nivel.NAO_AVALIADO
+        if any("magnifica" in r for r in x.ressalvas) and x.nivel != Nivel.REGRA:
+            return (f"{_ict_info(x)[0]} em AP: a incidência magnifica o coração; não usar para afirmar cardiomegalia.",
+                    Nivel.REGRA)
         return t[0].upper() + t[1:] + ".", nv
     if x.nivel == Nivel.NAO_AVALIADO:
         return f"{rotulo} não medido com confiança (segmentação de baixa confiabilidade).", Nivel.NAO_AVALIADO

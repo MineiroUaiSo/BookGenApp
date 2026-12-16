@@ -71,7 +71,7 @@ def test_descricao_cada_oracao_passa_o_validador(nome):
 def test_descricao_so_pa():
     d = _desc("pa_modelo")
     assert "incidência PA" in d and "perfil" not in d
-    assert "0,46" in d and "com incerteza" in d and "não exclui aumento da silhueta cardíaca" in d
+    assert "0,46" in d and "incerteza" in d and "não confirma nem afasta aumento da silhueta cardíaca" in d
     assert "rotação é possivelmente inadequada" in d
 
 
@@ -89,14 +89,14 @@ def test_descricao_perfil_so_nao_mede_nada():
 
 def test_descricao_ict_modelo_baixo_incerteza():
     d = _desc("pa_modelo")
-    assert "índice cardiotorácico foi medido em 0,46, com incerteza (±0,05; pode estar subestimado)" in d
-    assert "não exclui aumento da silhueta cardíaca" in d
+    assert "o índice cardiotorácico (ICT 0,46 (" in d and "com incerteza de ±0,05 e podendo estar subestimado" in d
+    assert "não confirma nem afasta aumento da silhueta cardíaca" in d and "exclui" not in d
 
 
 def test_descricao_ict_alto_sugere_e_vai_para_a_impressao():
     d = _desc("pa_ict_alto")
     assert "0,58" in d and "sugere aumento da silhueta cardíaca" in d
-    assert "Em síntese" in d and "acima de 0,50" in d
+    assert "Em síntese" in d and "acima de 0,55" in d
 
 
 def test_descricao_ict_ap_nao_afirma_cardiomegalia():

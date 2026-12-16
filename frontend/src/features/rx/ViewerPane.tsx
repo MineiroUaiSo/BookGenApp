@@ -4,17 +4,22 @@ import { renderUrl } from "../../api/client";
 import { centroid, cutoutMask, maskLayerPlan, pointInPolygon, tintMask } from "./maskUtils";
 import { labelBox, placeLabel, type Bounds } from "./labelLayout";
 import type { ActiveFilter } from "./filters";
+import { DIM_ALPHA, fillAlpha, fitBoxView, isEstimate, isVisible, structureBox, type StructPrefs } from "./structurePrefs";
 
 export interface PaneProps {
   image: RXImageAnalysis;
   label: string;
-  hidden: Set<string>;
-  opacity: number;
-  outlines: boolean;
+  /** visibilidade/solo/opacidades/contorno (ver structurePrefs.ts) */
+  prefs: StructPrefs;
   labels: boolean;
   measurements: boolean;
   hoverKey: string | null;
   onHover: (k: string | null) => void;
+  selectedKey?: string | null;
+  /** clique (sem arrastar) numa estrutura visível; null = clique fora */
+  onSelect?: (k: string | null) => void;
+  /** pedido de "Centralizar/zoom": muda `n` para repetir com a mesma estrutura */
+  focusReq?: { key: string; n: number } | null;
   highlightMeas: string | null;
   wl: { wc: number; ww: number } | null;
   apiBase: string;
@@ -112,7 +117,7 @@ export default function ViewerPane(p: PaneProps) {
   const hit = (ix: number, iy: number): Structure | null => {
     let best: Structure | null = null, bestA = Infinity;
     for (const st of image.structures) {
-      if (p.hidden.has(st.key) || st.polygon.length < 3) continue;
+      if (!isVisible(st, p.prefs) || st.polygon.length < 3) continue;
       if (pointInPolygon(ix, iy, st.polygon)) {
         const b = st.bbox;
         const a = b && b.length === 4 ? (b[2] - b[0]) * (b[3] - b[1]) : 1e12;
@@ -138,7 +143,28 @@ export default function ViewerPane(p: PaneProps) {
     const h = hit(ix, iy);
     if ((h?.key ?? null) !== p.hoverKey) p.onHover(h?.key ?? null);
   };
-  const onPointerUp = () => { drag.current = null; setDragging(false); };
+  const onPointerUp = (e: React.PointerEvent) => {
+    const d = drag.current;
+    drag.current = null; setDragging(false);
+    if (d && !d.moved && p.onSelect) {
+      const [ix, iy] = toImage(e.clientX, e.clientY);
+      p.onSelect(hit(ix, iy)?.key ?? null);
+    }
+  };
+
+  // "Centralizar/zoom": enquadra a bbox da estrutura pedida
+  useEffect(() => {
+    const req = p.focusReq;
+    if (!req) return;
+    const st = image.structures.find((x) => x.key === req.key);
+    const box = st && structureBox(st);
+    if (!box) return;
+    // mede na hora (o painel pode ter acabado de montar e `size` ainda ser o padrão)
+    const r = boxRef.current?.getBoundingClientRect();
+    const vw = r && r.width > 0 ? r.width : size.w, vh = r && r.height > 0 ? r.height : size.h;
+    const v = fitBoxView(box, image.width, image.height, vw, vh);
+    setZoom(v.zoom); setPan(v.pan);
+  }, [p.focusReq?.n, p.focusReq?.key, image.instance_id]);
 
   const onKey = (e: React.KeyboardEvent) => {
     const c = size.w / 2;
@@ -169,29 +195,48 @@ export default function ViewerPane(p: PaneProps) {
     };
     const byKey = new Map(image.structures.map((st) => [st.key, st]));
     const drawn = layers.map((l) => ({ ...l, st: byKey.get(l.key)! })).filter((l) => l.st);
-    for (const { st, mask: m } of drawn) {
-      if (p.hidden.has(st.key)) continue;
-      const hov = p.hoverKey === st.key;
-      if (m) {
-        ctx.globalAlpha = hov ? Math.min(1, p.opacity + 0.35) : p.opacity;
+    const focusKey = p.hoverKey ?? p.selectedKey ?? null;
+    const focusOn = !!focusKey && drawn.some((l) => l.st.key === focusKey && isVisible(l.st, p.prefs));
+    const mode = p.prefs.outlineMode;
+    // foco por último (por cima)
+    const ordered = focusOn ? [...drawn.filter((l) => l.st.key !== focusKey), ...drawn.filter((l) => l.st.key === focusKey)] : drawn;
+    for (const { st, mask: m } of ordered) {
+      if (!isVisible(st, p.prefs)) continue;
+      const foc = focusOn && st.key === focusKey;
+      const sel = p.selectedKey === st.key;
+      const dim = focusOn && !foc ? DIM_ALPHA : 1;
+      const est = isEstimate(st);
+      let a = fillAlpha(st, p.prefs) * dim;
+      if (foc) a = Math.min(1, Math.max(a, mode === "outline" ? 0.2 : 0) + 0.3);
+      if (m && a > 0) {
+        ctx.globalAlpha = a;
         ctx.drawImage(m, 0, 0);
         ctx.globalAlpha = 1;
       }
-      if ((p.outlines || hov) && st.polygon.length > 2) {
+      if ((mode !== "fill" || foc || sel) && st.polygon.length > 2) {
         ctx.beginPath();
         st.polygon.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
         ctx.closePath();
+        if (!m && foc) { ctx.fillStyle = st.color + "55"; ctx.fill(); }
+        const w = p.prefs.outlineWidth * (foc || sel ? 2 : 1);
+        if (sel) {   // halo para a seleção ficar visível sobre qualquer cor
+          ctx.lineWidth = (w + 2.5) * px; ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.setLineDash([]); ctx.stroke();
+        }
+        ctx.globalAlpha = dim < 1 ? 0.45 : 1;
         ctx.strokeStyle = st.color;
-        ctx.lineWidth = (hov ? 3 : 1.5) * px;
+        ctx.lineWidth = w * px;
+        // estimativa / baixa confiança: contorno tracejado
+        ctx.setLineDash(est ? [7 * px, 5 * px] : []);
         ctx.stroke();
-        if (!m && hov) { ctx.fillStyle = st.color + "55"; ctx.fill(); }
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
       }
     }
     if (p.labels) {
       ctx.font = `${Math.round(12 * px)}px system-ui, sans-serif`;
       ctx.textAlign = "center"; ctx.textBaseline = "middle";
       for (const st of image.structures) {
-        if (p.hidden.has(st.key) && p.hoverKey !== st.key) continue;
+        if (!isVisible(st, p.prefs) && p.hoverKey !== st.key) continue;
         const c = centroid(st.polygon, st.bbox);
         if (!c) continue;
         ctx.lineWidth = 3 * px; ctx.strokeStyle = "rgba(0,0,0,.8)"; ctx.strokeText(st.label, c[0], c[1]);
@@ -226,7 +271,7 @@ export default function ViewerPane(p: PaneProps) {
         });
       }
     }
-  }, [image, layers, s, tx, ty, size.w, size.h, p.hidden, p.opacity, p.outlines, p.labels, p.measurements, p.hoverKey, p.highlightMeas]);
+  }, [image, layers, s, tx, ty, size.w, size.h, p.prefs, p.labels, p.measurements, p.hoverKey, p.selectedKey, p.highlightMeas]);
 
   const original = `data:image/png;base64,${image.image_png_b64}`;
   const fid = p.filter && p.filter.id !== "none" ? p.filter : null;

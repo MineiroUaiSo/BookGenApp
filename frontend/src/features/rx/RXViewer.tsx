@@ -2,8 +2,11 @@ import { useEffect, useMemo, useState } from "react";
 import type { BodyRegion, RXAnalysis, RXImageAnalysis, RXView, RxFilterId, RxFilterSpec } from "../../types/api";
 import { listRxFilters } from "../../api/client";
 import ReliabilityAlert, { isLowReliability } from "../../components/ReliabilityAlert";
-import Legend from "./Legend";
+import Legend, { groupByCategory } from "./Legend";
 import ViewerPane from "./ViewerPane";
+import SeparateGrid from "./SeparateGrid";
+import StructureCard from "./StructureCard";
+import { effectiveColor, prefsStorageKey, separatePanels, useStructurePrefs } from "./structurePrefs";
 import { LOCAL_RX_FILTERS, RX_FILTER_AVISO, sliderParam, validSpecs, type ActiveFilter } from "./filters";
 
 const VIEW_LABEL: Record<RXView, string> = { PA: "PA", AP: "AP", LATERAL: "Perfil", OTHER: "Outra" };
@@ -47,9 +50,10 @@ function RegionNotice({ img, onConfirm }: { img: RXImageAnalysis; onConfirm?: Pr
 export default function RXViewer({ analysis, apiBase, dicom = false, onRegionConfirm }: Props) {
   const images = analysis.images;
   const [tab, setTab] = useState<string>(images[0]?.instance_id ?? "");
-  const [hidden, setHidden] = useState<Set<string>>(new Set());
-  const [opacity, setOpacity] = useState(0.45);
-  const [outlines, setOutlines] = useState(true);
+  const [prefs, dispatch] = useStructurePrefs(prefsStorageKey(analysis.study_id, tab || "_"));
+  const [mode, setMode] = useState<"full" | "separate">("full");
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [focusReq, setFocusReq] = useState<{ key: string; n: number } | null>(null);
   const [labels, setLabels] = useState(false);
   const [showMeas, setShowMeas] = useState(true);
   const [hoverKey, setHoverKey] = useState<string | null>(null);
@@ -105,11 +109,29 @@ export default function RXViewer({ analysis, apiBase, dicom = false, onRegionCon
     return cur ? [cur] : [];
   }, [images, tab, sideBySide]);
 
-  const structures = useMemo(() => shown.flatMap((i) => i.structures), [shown]);
+  // cores escolhidas pelo usuário entram aqui (máscaras retingidas); o resto da imagem é o mesmo objeto
+  const colors = prefs.colors;
+  const painted: RXImageAnalysis[] = useMemo(() => shown.map((img) => {
+    if (!img.structures.some((st) => colors[st.key])) return img;
+    return { ...img, structures: img.structures.map((st) => (colors[st.key] ? { ...st, color: colors[st.key] } : st)) };
+  }), [shown, colors]);
+  const structures = useMemo(() => painted.flatMap((i) => i.structures), [painted]);
+  const legendOrder = useMemo(() => groupByCategory(structures).flatMap(([, l]) => l.map((s) => s.key)), [structures]);
+  const panels = useMemo(() => (mode === "separate" ? separatePanels(painted, prefs, legendOrder) : []),
+    [mode, painted, prefs, legendOrder]);
+  const selected = selectedKey ? structures.find((s) => s.key === selectedKey) ?? null : null;
 
-  const toggle = (k: string) => setHidden((h) => { const n = new Set(h); n.has(k) ? n.delete(k) : n.add(k); return n; });
-  const setMany = (keys: string[], visible: boolean) =>
-    setHidden((h) => { const n = new Set(h); keys.forEach((k) => (visible ? n.delete(k) : n.add(k))); return n; });
+  // troca de incidência: limpa seleção e pedido de zoom
+  useEffect(() => { setSelectedKey(null); setFocusReq(null); }, [tab]);
+
+  const focusOn = (key: string) => setFocusReq((f) => ({ key, n: (f?.n ?? 0) + 1 }));
+  const pickPanel = (instanceId: string, key: string) => {
+    if (!sideBySide) setTab(instanceId);
+    setMode("full");
+    dispatch({ type: "solo", key, force: true });
+    // depois da troca de aba (que limpa seleção e foco), seleciona e enquadra
+    setTimeout(() => { setSelectedKey(key); focusOn(key); }, 0);
+  };
 
   if (!images.length) return <div className="card">Nenhuma imagem analisada.</div>;
 
@@ -125,22 +147,40 @@ export default function RXViewer({ analysis, apiBase, dicom = false, onRegionCon
         )}
       </div>
 
-      <div className={`panes${sideBySide ? " side" : ""}`}>
-        {shown.map((img) => (
-          <ViewerPane key={img.instance_id} image={img} label={imageLabel(img, images.indexOf(img))}
-            hidden={hidden} opacity={opacity} outlines={outlines} labels={labels} measurements={showMeas}
-            hoverKey={hoverKey} onHover={setHoverKey} highlightMeas={hlMeas} wl={wlCommitted} apiBase={apiBase}
-            filter={filterCommitted} />
-        ))}
+      <div className="btn-row no-print rx-mode" role="group" aria-label="Modo de exibição">
+        <button type="button" className="btn small" aria-pressed={mode === "full"} onClick={() => setMode("full")}>Vista completa</button>
+        <button type="button" className="btn small" aria-pressed={mode === "separate"} onClick={() => setMode("separate")}>Separar estruturas</button>
       </div>
-      <p className="hint no-print">Roda do mouse ou botões +/− para zoom; arraste para mover.</p>
+
+      {mode === "separate" ? (
+        <SeparateGrid panels={panels} images={painted} prefs={prefs} onPick={pickPanel}
+          hoverKey={hoverKey} onHover={setHoverKey}
+          viewLabel={(id) => { const i = images.findIndex((x) => x.instance_id === id); return i >= 0 ? imageLabel(images[i], i) : ""; }} />
+      ) : (
+        <>
+          <div className={`panes${sideBySide ? " side" : ""}`}>
+            {painted.map((img, k) => (
+              <ViewerPane key={img.instance_id} image={img} label={imageLabel(shown[k], images.indexOf(shown[k]))}
+                prefs={prefs} labels={labels} measurements={showMeas}
+                hoverKey={hoverKey} onHover={setHoverKey} selectedKey={selectedKey} onSelect={setSelectedKey}
+                focusReq={focusReq} highlightMeas={hlMeas} wl={wlCommitted} apiBase={apiBase}
+                filter={filterCommitted} />
+            ))}
+          </div>
+          <p className="hint no-print">Roda do mouse ou botões +/− para zoom; arraste para mover; toque/clique numa estrutura para ver detalhes.</p>
+          {selected && (
+            <div className="no-print">
+              <StructureCard structure={selected} color={effectiveColor(selected, prefs)} solo={prefs.solo === selected.key}
+                onFocus={() => focusOn(selected.key)}
+                onSolo={() => dispatch({ type: "solo", key: selected.key })}
+                onHide={() => { dispatch({ type: "toggle", key: selected.key, all: legendOrder }); setSelectedKey(null); }}
+                onClose={() => setSelectedKey(null)} />
+            </div>
+          )}
+        </>
+      )}
 
       <div className="viewer-tools no-print">
-        <label>Opacidade
-          <input type="range" min={0} max={1} step={0.05} value={opacity}
-            onChange={(e) => setOpacity(Number(e.target.value))} aria-label="Opacidade das máscaras" />
-        </label>
-        <label><input type="checkbox" checked={outlines} onChange={(e) => setOutlines(e.target.checked)} /> Contornos</label>
         <label><input type="checkbox" checked={labels} onChange={(e) => setLabels(e.target.checked)} /> Rótulos</label>
         <label><input type="checkbox" checked={showMeas} onChange={(e) => setShowMeas(e.target.checked)} /> Medidas</label>
         {dicom && (
@@ -184,8 +224,9 @@ export default function RXViewer({ analysis, apiBase, dicom = false, onRegionCon
       )}
 
       <div className="no-print">
-        <Legend structures={structures} hidden={hidden} onToggle={toggle} onSetMany={setMany}
-          hoverKey={hoverKey} onHover={setHoverKey} />
+        <Legend structures={structures} prefs={prefs} dispatch={dispatch}
+          hoverKey={hoverKey} onHover={setHoverKey} selectedKey={selectedKey}
+          onSelect={(k) => { setSelectedKey(k); if (mode === "separate") setMode("full"); }} />
       </div>
 
       {shown.map((img) => (

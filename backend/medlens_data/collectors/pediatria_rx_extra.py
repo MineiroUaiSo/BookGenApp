@@ -513,6 +513,8 @@ def candidates(per_band: int = 30, use_cxas: bool = True) -> dict:
         _save_masks(cdir(r), pred)
         jp.write_text(json.dumps({"seg_quality": a.quality.get("segmentação", ""), "shape": list(img.shape)}))
         print("pipeline", i + 1, "/", len(sample), r["id"], flush=True)
+    if os.environ.get("MEDLENS_PED_PHASE1_ONLY"):
+        return {}
     if use_cxas:
         bands = os.environ.get("MEDLENS_PED_CXAS_BANDS", "0-1a,1-5a").split(",")
         todo = [r for r in sample if r["extra"]["age_band"] in bands and not (cdir(r) / "cxas_heart.png").exists()]

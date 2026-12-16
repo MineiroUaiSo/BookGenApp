@@ -62,7 +62,8 @@ def test_rx_ficha_ict_heuristica_nao_avaliado():
 def test_rx_ficha_ap_leva_ressalva_de_magnificacao():
     ict = _fato(_fi(_img(view=RXView.AP, ict=0.55)), "ict")
     assert any("magnifica" in r for r in ict.ressalvas)
-    assert ict.nivel == FI.Nivel.REGRA
+    assert ict.nivel == FI.Nivel.MEDIDO                 # R6: AP 0,50-0,60 = limítrofe
+    assert _fato(_fi(_img(view=RXView.AP, ict=0.62)), "ict").nivel == FI.Nivel.REGRA
 
 
 def test_rx_ficha_sem_dispositivos_nao_avaliado():

@@ -96,8 +96,9 @@ def test_rx_laudo_sem_phi_no_markdown(nome):
 
 def test_rx_laudo_ict_pa_baixo_declara_incerteza_sem_afirmar_normal():
     t = [fr.texto for fr in _secao(LA.build_laudo(CENARIOS["pa_modelo"]), "achados").frases]
-    assert ("Índice cardiotorácico medido 0,46, com incerteza (±0,05; pode estar subestimado): "
-            "não exclui aumento da silhueta cardíaca.") in t
+    frase = next(x for x in t if x.startswith("O índice cardiotorácico (ICT 0,46 ("))   # R6: banda + intervalo
+    assert "faixa limítrofe (0,45–0,55)" in frase and "±0,05" in frase and "subestimado" in frase
+    assert "não confirma nem afasta aumento da silhueta cardíaca" in frase and "exclui" not in frase
 
 
 def test_rx_laudo_ict_pa_alto_sugere_aumento_e_entra_na_impressao():

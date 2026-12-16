@@ -109,7 +109,8 @@ def ctr_assessment(img: RXImageAnalysis, v: float):
     análise traz idade (`age_months`, preenchido pelo integrador). PA declarada = tag/declaração, não estimativa."""
     zones = {k: CAL.zone(k, sc) for k, sc in (img.model_scores or {}).items()}
     age = getattr(img, "age_months", None)
-    declared = bool(getattr(img, "view_declared", False)) or "tag DICOM" in (img.quality or {}).get("incidência", "")
+    inc = (img.quality or {}).get("incidência", "")
+    declared = bool(getattr(img, "view_declared", False)) or "tag DICOM" in inc or "declarada" in inc
     return MEAS.assess_ctr(v, img.view.value, img.quality, zones, age, declared)
 
 
