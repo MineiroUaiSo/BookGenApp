@@ -40,11 +40,14 @@ def test_file_without_possible_cut_keeps_three_zones(monkeypatch):
 
 
 def test_possible_finding_label_and_probability(calib):
-    f = _codes(_row({"Effusion": 0.5}))["rx.model.effusion"]
+    fs = _codes(_row({"Effusion": 0.5}))
+    assert "rx.model.effusion" not in fs                       # R6 (dono): 'possível' é observação, código próprio
+    f = fs["rx.model_possible.effusion"]
     assert f.label.startswith("Possível derrame pleural") and "%" in f.label and f.severity == "borderline"
+    assert "observação" in f.label and F.is_observation(f) and not F.is_alert(f)
     assert f.confidence <= 0.45
     g = _codes(_row({"Effusion": 0.7}))["rx.model.effusion"]
-    assert g.label.startswith("Sugestivo de derrame pleural")
+    assert g.label.startswith("Sugestivo de derrame pleural") and F.is_alert(g)
 
 
 def test_opacity_group_shows_only_the_strongest(calib):
@@ -57,7 +60,9 @@ def test_ctr_bands_pa_ap_with_interval(calib):
     assert not _codes(_row(ctr=0.44))
     f = _codes(_row(ctr=0.47))["rx.cardiothoracic_ratio_borderline"]
     assert "ICT 0,47 (0,42–0,52)" in f.label and f.severity == "borderline"
-    assert _codes(_row(ctr=0.56))["rx.cardiomegaly"].severity == "abnormal"
+    assert f.label.startswith("Observação") and not F.is_alert(f)          # R6 (dono): limítrofe = observação
+    g = _codes(_row(ctr=0.56))["rx.cardiomegaly"]
+    assert g.severity == "abnormal" and F.is_alert(g)
     ap = _codes(_row(ctr=0.58, view="AP"))
     assert "rx.cardiothoracic_ratio_borderline" in ap and "rx.cardiomegaly" not in ap
     assert _codes(_row(ctr=0.62, view="AP"))["rx.cardiomegaly"].severity == "borderline"
@@ -151,6 +156,11 @@ def test_alert_definitions():
     assert not E.is_alert({"code": "rx.model_indeterminate.effusion", "severity": "borderline"})
     assert not E.is_alert({"code": "rx.technique_limitations", "severity": "borderline"})
     assert E.is_alert({"code": "rx.hemidiaphragm_elevation_left", "severity": "borderline"})
+    # R6 (decisão do dono): ICT limítrofe e modelo 'possível' são observações; 'sugestivo' segue alerta
+    assert not E.is_alert({"code": "rx.cardiothoracic_ratio_borderline", "severity": "borderline"})
+    assert not E.is_alert({"code": "rx.model_possible.effusion", "severity": "borderline"})
+    assert E.is_alert({"code": "rx.model.effusion", "severity": "borderline"})
+    assert E.is_alert_legacy({"code": "rx.cardiothoracic_ratio_borderline", "severity": "borderline"})
     assert E.is_alert_plan({"code": "rx.model.effusion", "severity": "borderline"})
     assert not E.is_alert_plan({"code": "rx.hemidiaphragm_elevation_left", "severity": "borderline"})
     assert not E.is_alert_plan({"code": "rx.model.effusion", "severity": "borderline", "label": "Possível derrame pleural (≈ 30%)"})
@@ -164,3 +174,10 @@ def test_geometric_thresholds_default_and_override(monkeypatch, calib):
     monkeypatch.setattr(F, "_TUNING", {"geometric_rules": {"tracheal_deviation_pct_borderline": 4.3}})
     assert "rx.tracheal_deviation" not in _codes(row)
     assert F.geom_threshold("costophrenic_angle_deg") == 95.0
+
+
+def test_observacoes_vem_depois_dos_alertas(calib):
+    fs = F.study_findings([E.image_ns(_row({"Effusion": 0.5, "Consolidation": 0.7}, ctr=0.47))])
+    obs = [F.is_observation(f) for f in fs]
+    assert obs == sorted(obs)                                  # alertas primeiro, observações depois
+    assert [f.code for f in fs if F.is_alert(f)] == ["rx.model.consolidation"]

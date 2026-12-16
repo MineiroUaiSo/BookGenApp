@@ -154,3 +154,23 @@ def test_rx_laudo_markdown_marca_rascunho_e_nota_de_ia():
 def test_rx_laudo_heuristica_nao_repete_frase_de_achado():
     textos = [f.texto for s in LA.build_laudo(CENARIOS["heuristica"]).secoes if s.id == "achados" for f in s.frases]
     assert len(textos) == len(set(textos))
+
+
+def test_rx_laudo_r6_alerta_x_observacao():
+    """Decisão do dono (R6): 'sugestivo' = alerta; 'possível' = observação; ICT limítrofe = observação (com intervalo)."""
+    a = _a(_img(zones={"Effusion": "sugestivo", "Atelectasis": "possivel"}, probs={"Effusion": 0.7, "Atelectasis": 0.4}))
+    l = LA.build_laudo(a)
+    modelo = [fr.texto for fr in _secao(l, "sinais_modelo").frases]
+    assert any(t.startswith("Modelo auxiliar (alerta): possível derrame pleural") for t in modelo)
+    assert any(t.startswith("Modelo auxiliar (observação, abaixo do corte de alerta): possível atelectasia")
+               for t in modelo)
+    ach = " ".join(fr.texto for fr in _secao(l, "achados").frases)
+    assert "faixa limítrofe" in ach and "(observação, não alerta)" in ach
+    imp = " ".join(fr.texto for fr in _secao(l, "impressao").frases)
+    assert "limítrofe" not in imp
+    f = FI.build_ficha(a)
+    fat = {x.chave: x for x in f.fatos}
+    assert FI.OBSERVACAO in fat["ict"].ressalvas
+    assert FI.OBSERVACAO in fat["modelo.atelectasis"].ressalvas and FI.ALERTA in fat["modelo.effusion"].ressalvas
+    for fr in _secao(l, "sinais_modelo").frases:
+        assert LX.problemas(fr.texto, fr.nivel) == [], fr.texto

@@ -351,3 +351,44 @@ Dados (git-ignorados): `data/bench/rx_round2/iu_xray.*.jsonl` + `npz/` (cache co
 `cd backend && python -m pytest -o addopts="" -q` (suíte completa, com as bandas do ICT aprovadas como padrão e o ramo
 pediátrico): **1705 passed, 16 skipped, 1 xfailed** (13 min). Os 7 testes de redação do ICT (ficha/laudo/descrição)
 foram atualizados para as bandas aprovadas ("não confirma nem afasta", intervalo, corte 0,55 em PA / 0,60 em AP).
+
+
+## Decisões do dono (finais, delegadas ao orquestrador) — alerta × observação
+
+Data: 2026-12-16. (a) ICT na faixa **limítrofe** → **observação** (valor + intervalo, severidade "borderline", rótulo
+"Observação: índice cardiotorácico na faixa limítrofe … ICT 0,47 (0,42–0,52)…"); **não** conta no orçamento de
+alertas nem entra na Impressão; "aumentado" continua achado/alerta. (b) Escore do modelo **"sugestivo"** (espec. ≈ 0,90)
+continua **alerta** (código `rx.model.<patologia>`); **"possível"** (espec. ≈ 0,85) vira **observação** com a
+probabilidade: código novo `rx.model_possible.<patologia>` (mesmo padrão de `rx.model_indeterminate.`), rótulo
+"Possível X (probabilidade calibrada ≈ p%) — observação do modelo, abaixo do corte de alerta".
+
+Implementação: `app/rx/findings.py` (`CTR_OBSERVATION_CODE`, `MODEL_POSSIBLE_PREFIX`, `OBSERVATION_PREFIXES`,
+`is_observation()`, `is_alert()`; lista ordenada com alertas antes das observações); `app/rx/ficha.py` (ressalva
+`OBSERVACAO` no fato do ICT limítrofe e nos fatos de modelo "possivel", `ALERTA` nos "sugestivo"); `app/rx/laudo.py`
+("Modelo auxiliar (alerta): possível X …" × "Modelo auxiliar (observação, abaixo do corte de alerta): possível X …";
+ICT limítrofe "(observação, não alerta)" em Achados, nunca na Impressão); `app/rx/claim_check.py` (só comentário:
+as duas zonas continuam sustentando a menção do texto da IA, pois ambas são exibidas). `bench/rx_rules_eval.py`:
+`is_alert` = definição de produção; `is_alert_legacy` = definição anterior. Testes: `test_rx_findings_r6.py`,
+`test_rx_laudo.py::test_rx_laudo_r6_alerta_x_observacao`.
+
+**B3 refeito** (`cd backend && python -m bench.rx_rules_eval normals --cv --out-dir <scratch>`; 4,5 s). O cache B0
+cresceu desde a seção B3 (agora 1.087–1.089 estudos, **517 `rx.normal`** com frontal nossa; a extração em segundo
+plano ainda acrescentava estudos entre as execuções — os normais não mudaram). Mesmos achados, duas definições de
+alerta (a "antes" recalculada com os códigos antigos, i.e. `rx.model_possible.*` contado como `rx.model.*`):
+
+| IU dev, validação cruzada por estudo | antes (limítrofe e "possível" = alerta) | depois (= observação) |
+|---|---|---|
+| rx.normal **sem alerta** | 0,522 [0,479–0,565] (270/517) | **0,814 [0,779–0,845] (421/517)** |
+| rx.normal sem achado abnormal / modelo sugestivo (def. do plano) | 0,834 [0,799–0,863] (431/517) | 0,834 [0,799–0,863] (431/517) |
+| derrame: coberto por alerta | 0,833 [0,762–0,886] (115/138) | 0,790 [0,714–0,850] (109/138) |
+| cardiomegalia: coberto por alerta | 0,973 [0,946–0,987] (256/263) | 0,837 [0,787–0,876] (220/263) |
+| consolidação: coberto por alerta | 0,804 [0,675–0,890] (41/51) | 0,680 [0,542–0,792] (34/51) |
+| atelectasia: coberto por alerta | 0,788 [0,697–0,857] (78/99) | 0,707 [0,611–0,788] (70/99) |
+| derrame: nada exibido (nem alerta nem observação) | 0,072 (10/138) | 0,072 (10/138) — inalterado |
+
+Disparos em normais depois: `rx.model.cardiomegaly` 37, `rx.model.atelectasis` 37, `rx.model.effusion` 16,
+`rx.model.pneumonia` 15, `rx.model.consolidation` 11, `rx.cardiomegaly` 8, hemicúpulas 7+7, desvio traqueal 6.
+As 182 observações de ICT limítrofe e as ~53 "possível" em normais continuam exibidas, como observação.
+Leitura: a meta "normais sem alerta ≥ 0,75" passa a ser atingida (0,814); o preço é a cobertura **por alerta** dos alvos
+(cardiomegalia −14 p.p., consolidação −12, atelectasia −8, derrame −4) — esses casos não somem: aparecem como
+observação (o "nada exibido" não muda). Números IU são otimistas (TXRV 'all' treinou em OpenI).

@@ -72,6 +72,13 @@ def fmt(d: dict) -> str:
 
 
 def is_alert(f: dict) -> bool:
+    """Production definition (app.rx.findings.is_alert, R6 owner decision): ICT 'limítrofe' and model 'possível' are
+    observations, not alerts. NON_ALERT_PREFIX above is the pre-decision definition (kept for the 'antes' column)."""
+    from app.rx.findings import is_alert as prod_is_alert
+    return prod_is_alert(f)
+
+
+def is_alert_legacy(f: dict) -> bool:
     return f["severity"] != "normal" and not f["code"].startswith(NON_ALERT_PREFIX)
 
 

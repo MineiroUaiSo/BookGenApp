@@ -160,11 +160,17 @@ def pediatric_cxas_heart_gate(age_months: Optional[float], declared_view: Option
             and seg_cxas.enabled())
 
 
-def _resize_mask(m: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
-    if m.shape == tuple(shape):
-        return m.astype(bool)
-    from PIL import Image
-    return np.asarray(Image.fromarray(m.astype(np.uint8) * 255).resize((shape[1], shape[0]), Image.NEAREST)) > 127
+_resize_mask = seg_cxas.resize_mask
+
+
+def _swap_origin(structures, masks, keys, full, scale, spacing, origin="cxas") -> list[Structure]:
+    """Rebuild the structures in `keys` from `masks` with another origin (same order in the list)."""
+    out = []
+    for st in structures:
+        if st.key in keys:
+            st = (_structures({st.key: masks[st.key]}, full, scale, spacing, origin) or [st])[0]
+        out.append(st)
+    return out
 
 
 def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, use_model: Optional[bool] = None,
@@ -174,6 +180,7 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
     `pediatric_cxas_heart_gate`. declared_view = incidência declarada pelo médico (não a estimada)."""
     pediatric = age_months is not None
     cx_frontal = None        # resultado do CXAS já calculado (evita 2a execução de ~60 s)
+    cx_tried = False         # True quando o CXAS já rodou nesta imagem (mesmo se falhou: não tenta de novo)
     img = _as_u8(img_uint8)
     # PHI em pixels: mascara texto queimado ANTES de qualquer heurística/segmentação e do PNG enviado à IA externa
     burned = BurnedTextResult(tag=burned_in_tag(ds))
@@ -279,19 +286,30 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
                     notes.append("escápulas projetadas sobre os campos pulmonares: provável incidência AP")
             masks = canvas_masks(masks)
             s_full = to_canvas(s)
-            cxas_heart = False
-            if origin == "model" and not onnx_front and pediatric_cxas_heart_gate(age_months, declared_view):
-                cx_frontal = seg_cxas.segment(img, "frontal")
-                h = (cx_frontal or {}).get("heart")
+            cx_keys: set[str] = set()
+            ped_gate = pediatric_cxas_heart_gate(age_months, declared_view)
+            if not onnx_front and seg_cxas.enabled():
+                cx_frontal, cx_tried = seg_cxas.segment(img, "frontal"), True   # 1 execução, reaproveitada abaixo
+            if cx_frontal and origin == "model" and ped_gate:
+                h = cx_frontal.get("heart")
                 if h is not None and h.any():
                     masks["heart"] = _resize_mask(h, masks["left_lung"].shape)   # pulmões continuam da PSPNet
-                    cxas_heart = True
+                    cx_keys.add("heart")
                     notes.append("pediatria (>= 5 anos, PA declarada): coração do CXAS no lugar do da PSPNet para o ICT")
+            # R6: aorta e traqueia do CXAS no lugar das da PSPNet/heurística (Dice PAX-Ray++ aorta 0,90 x 0,18;
+            # traqueia 0,86 x 0,59). Criança só dentro do portão pediátrico (sem evidência < 5 anos / AP).
+            if cx_frontal and (not pediatric or ped_gate):
+                swapped = [k for k in seg_cxas.FRONTAL_PREFER if cx_frontal.get(k) is not None and cx_frontal[k].any()]
+                for k in swapped:
+                    masks[k] = _resize_mask(cx_frontal[k], (ch, cw))
+                cx_keys.update(swapped)
+                if swapped:
+                    notes.append("CXAS (modelo de pesquisa, MIT, não certificado) no lugar do modelo base: "
+                                 + ", ".join(swapped))
             structures = _structures(masks, full, scale, spacing, origin, _ORDER,
                                      conf=ONNX_CONF["frontal"] if onnx_front else None)
-            if cxas_heart:
-                structures = [(_structures({"heart": masks["heart"]}, full, scale, spacing, "cxas") or [st])[0]
-                              if st.key == "heart" else st for st in structures]
+            if cx_keys:
+                structures = _swap_origin(structures, masks, cx_keys, full, scale, spacing)
             measurements, ex = measure.measure_frontal(masks, conv, view.value, origin=origin)
             if origin == "heuristic":
                 measurements = _distrust_heuristic_ctr(measurements, ex, quality)
@@ -308,32 +326,81 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
     elif kind == "chest_lateral":
         hint = seg_model.lung_field_from_probs(info["prob"], s.shape) if info.get("prob") is not None else None
         onnx_lat = None
-        masks = seg_onnx.segment_lateral(work, V.posterior_side_from_tags(ds), pediatric=pediatric) if allow_model else None
+        tag_post = V.posterior_side_from_tags(ds)
+        masks = seg_onnx.segment_lateral(work, tag_post, pediatric=pediatric) if allow_model else None
         if masks is not None:
             onnx_lat = seg_onnx.info("perfil")
         else:
-            masks = H.segment_chest_lateral(s, V.posterior_side_from_tags(ds), hint)
+            masks = H.segment_chest_lateral(s, tag_post, hint)
         if masks is not None:
             masks = canvas_masks(masks)
-            if onnx_lat:
+        # R6: com CXAS ligado, coração/aorta/traqueia/coluna/esterno do perfil vêm do CXAS (anatomicamente corretos
+        # em 20/20 perfis reais IU, trilha_r6_G0_log.md) no lugar dos priors geométricos; campo pulmonar e
+        # diafragma continuam do MedLens (sinal de imagem).
+        cx_lat, cx_tried = (seg_cxas.segment(img, "lateral"), True) if seg_cxas.enabled() else (None, False)
+        cx_frontal = cx_lat                       # reaproveitado no preenchimento abaixo (mesma imagem/vista)
+        shape_c = (ch, cw)
+        lat_cx = seg_cxas.lateral_masks(cx_lat, shape_c, (masks or {}).get("lung_field"))
+        if masks is None and lat_cx:
+            masks = {"_posterior": np.array([0]), "_posterior_conf": np.array([0])}
+        if masks is not None:
+            cx_post = seg_cxas.lateral_posterior(cx_lat) if lat_cx else None
+            if lat_cx:
+                for k in seg_cxas.LATERAL_REPLACE:
+                    masks.pop(k, None)            # o prior geométrico sai mesmo se o CXAS não tiver a estrutura
+                masks.update(lat_cx)
+                masks["_estimativa"] = tuple(k for k in masks.get("_estimativa", ()) if k not in lat_cx)
+            if onnx_lat and not lat_cx:
                 seg_desc = (f"ONNX MedLens perfil ({onnx_lat['version']}, sha {onnx_lat['sha256']}); treinado em adultos "
                             "(dado sintético de TC), não validado em crianças — confirme visualmente")
                 # estruturas de modelo perdem a marca "estimativa"; as que o modelo não produziu simplesmente não saem
                 structures = _structures(masks, full, scale, spacing, "model", _ORDER, conf=ONNX_CONF["lateral"])
                 quality["confiabilidade"] = "Segmentação do perfil por modelo ONNX (não validado em radiografia real): confira."
+            elif lat_cx:
+                base_desc = ("campo pulmonar/diafragma por sinal de imagem" if not onnx_lat else
+                             f"campo pulmonar/diafragma por ONNX MedLens perfil ({onnx_lat['version']})")
+                seg_desc = (f"{', '.join(sorted(lat_cx))} por CXAS (modelo de pesquisa, MIT, não certificado; "
+                            f"coluna e aorta só no segmento torácico); {base_desc}")
+                lat_keep = {k: v for k, v in masks.items() if k not in lat_cx}
+                structures = _structures(lat_keep, full, scale, spacing, "model" if onnx_lat else "heuristic", _ORDER,
+                                         conf=ONNX_CONF["lateral"] if onnx_lat else None)
+                structures += _structures(lat_cx, full, scale, spacing, "cxas", _ORDER)
+                structures.sort(key=lambda st: _ORDER.index(st.key) if st.key in _ORDER else len(_ORDER))
+                if not onnx_lat:
+                    marcar_estimativas(structures, masks.get("_estimativa", ()))
+                quality["confiabilidade"] = (
+                    "Perfil: estruturas mediastinais e ósseas por CXAS (pesquisa; anatomia plausível em 20/20 perfis "
+                    "reais, sem verdade-terreno de radiologista); campo pulmonar e diafragma por sinal de imagem "
+                    "(baixa confiança). Sem medidas derivadas do perfil — confirme visualmente.")
+                if pediatric:
+                    quality["confiabilidade"] += " CXAS treinado em adultos: em crianças só conferido visualmente."
             else:
                 seg_desc = ("campo pulmonar/diafragma por sinal de imagem (PSPNet como guia) + priors anatômicos (perfil) — baixa confiança" if hint is not None
                             else "campo pulmonar/diafragma por sinal de imagem + priors anatômicos (perfil) — baixa confiança")
                 structures = _structures(masks, full, scale, spacing, "heuristic", _ORDER)
                 marcar_estimativas(structures, masks.get("_estimativa", ()))
                 quality["confiabilidade"] = HEUR_WARN
-            post = "direita" if int(masks["_posterior"][0]) == 1 else "esquerda"
-            if int(masks.get("_posterior_conf", [1])[0]) == 1:
-                quality["orientação"] = f"coluna à {post} da imagem (estimada)"
+            if cx_post is not None:
+                # CXAS (coluna x esterno/coração) é mais confiável que as pistas de sinal: define o lado da coluna
+                prev = ("right" if int(masks["_posterior"][0]) == 1 else "left",
+                        int(masks.get("_posterior_conf", [1])[0]) == 1)
+                masks["_posterior"] = np.array([1 if cx_post == "right" else 0])
+                masks["_posterior_conf"] = np.array([1])
+                post = "direita" if cx_post == "right" else "esquerda"
+                quality["orientação"] = f"coluna à {post} da imagem (CXAS: coluna x esterno)"
+                if tag_post is not None and tag_post != cx_post:
+                    notes.append("orientação do perfil: tag DICOM (PatientOrientation) diverge das estruturas do CXAS; "
+                                 "prevalece a anatomia segmentada — confira a tag")
+                elif tag_post is None and prev[1] and prev[0] != cx_post:
+                    notes.append("orientação do perfil: pistas de sinal discordavam do CXAS; prevalece o CXAS")
             else:
-                quality["orientação"] = (f"INCERTA — pistas de imagem discordantes (melhor palpite: coluna à {post}); "
-                                         "coluna e esterno não posicionados")
-                notes.append("perfil sem tag de orientação e pistas discordantes: lado da coluna incerto")
+                post = "direita" if int(masks["_posterior"][0]) == 1 else "esquerda"
+                if int(masks.get("_posterior_conf", [1])[0]) == 1:
+                    quality["orientação"] = f"coluna à {post} da imagem (estimada)"
+                else:
+                    quality["orientação"] = (f"INCERTA — pistas de imagem discordantes (melhor palpite: coluna à {post}); "
+                                             "coluna e esterno não posicionados")
+                    notes.append("perfil sem tag de orientação e pistas discordantes: lado da coluna incerto")
     elif kind == "abdomen":
         masks = canvas_masks(H.segment_abdomen(s))
         quality["confiabilidade"] = HEUR_WARN
@@ -358,9 +425,9 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
                 st.label = "ossos da pelve (limiar)"
 
     if kind in ("chest_frontal", "chest_lateral") and structures and seg_cxas.enabled():
-        cx = cx_frontal if (kind == "chest_frontal" and cx_frontal is not None) else \
-            seg_cxas.segment(img, "lateral" if kind == "chest_lateral" else "frontal")
-        add = seg_cxas.fill_masks(cx, {s.key for s in structures}) if cx else {}
+        cx = cx_frontal if cx_tried else seg_cxas.segment(img, "lateral" if kind == "chest_lateral" else "frontal")
+        add = seg_cxas.fill_masks(cx, {s.key for s in structures},
+                                  "lateral" if kind == "chest_lateral" else "frontal") if cx else {}
         added = _structures(add, full, (1.0, 1.0), spacing, "cxas") if add else []
         if added:
             structures = structures + added

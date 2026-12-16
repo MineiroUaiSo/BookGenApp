@@ -18,6 +18,9 @@ VERSAO = "rx_ficha/v1"
 REGIOES = ("pleura", "pulmoes", "mediastino_hilos", "coracao_vasos", "diafragma", "ossos_partes_moles", "dispositivos")
 LIMITE_ICT = 0.50          # legado (R5); o ICT usa as bandas de measure.CTR_BANDS desde o R6
 ZONAS_COM_FATO = (CAL.ZONE_SUGGESTIVE, CAL.ZONE_POSSIBLE, CAL.ZONE_INDETERMINATE)
+# R6 (decisão do dono): ICT limítrofe e modelo 'possível' são OBSERVAÇÕES (fora do orçamento de alertas)
+OBSERVACAO = "observação (não conta como alerta)"
+ALERTA = "alerta (especificidade ≈ 0,90 vs normais em dev)"
 
 
 class Nivel(str, Enum):
@@ -143,6 +146,8 @@ def _ict(b: _Builder, img: RXImageAnalysis, n: int) -> None:
         return
     nivel = Nivel.REGRA if a.category == "aumentado" else Nivel.MEDIDO
     ress = (("incidência AP magnifica a silhueta cardíaca; não usar para afirmar cardiomegalia",) if ap else ())
+    if a.category == "limitrofe":
+        ress += (OBSERVACAO,)                    # R6: limítrofe = observação (valor + intervalo), não alerta
     faixa = (f"faixa {a.category} ({a.band_text} em {img.view.value})",)
     b.add("ict", m[0], nivel, "coracao_vasos", "modelo", n, fontes=("S6",),
           ressalvas=ress + (a.text, *faixa, *a.notes, ICT_INCERTEZA_TXT))
@@ -184,6 +189,10 @@ def _modelo(b: _Builder, img: RXImageAnalysis, n: int) -> None:
             if zona not in ZONAS_COM_FATO:
                 continue                     # nao_sugerido nunca vira frase de ausência (D1)
             valor, rs = (round(float(prob), 3) if prob is not None else None), []
+            if zona == CAL.ZONE_POSSIBLE:
+                rs.append(OBSERVACAO)            # R6: 'possível' = observação; só 'sugestivo' é alerta
+            elif zona == CAL.ZONE_SUGGESTIVE:
+                rs.append(ALERTA)
         if k in CAL.INSUFFICIENT_EVIDENCE:
             zona = CAL.ZONE_INDETERMINATE
             rs.append("evidência insuficiente: não permite afirmar nem afastar")

@@ -143,7 +143,7 @@ def _ict_clausula(x) -> tuple[str, Nivel]:
                 Nivel.REGRA)
     if cat == "limitrofe":
         return (f"o índice cardiotorácico ({txt}) está na faixa limítrofe ({faixa}), com incerteza de ±0,05 e podendo estar "
-                "subestimado; não confirma nem afasta aumento da silhueta cardíaca", Nivel.MEDIDO)
+                "subestimado; não confirma nem afasta aumento da silhueta cardíaca (observação, não alerta)", Nivel.MEDIDO)
     return (f"o índice cardiotorácico ({txt}) está abaixo da faixa de atenção, com incerteza de ±0,05 e podendo estar "
             "subestimado; não confirma nem afasta aumento da silhueta cardíaca", Nivel.MEDIDO)
 
@@ -202,7 +202,9 @@ def _sinais(f: Ficha) -> list[Frase]:
         if x.zona in ("sugestivo", "possivel"):        # ambos viram "possível" (teto do nível SUGERIDO_MODELO)
             p = (f"probabilidade calibrada ≈ {_n(float(x.valor))}" if x.valor is not None
                  else "escore bruto, sem calibração")
-            t = f"Modelo auxiliar: possível {nome} ({p}); escore de modelo; não confirma nem afasta."
+            # R6 (decisão do dono): 'sugestivo' = alerta; 'possível' = observação abaixo do corte de alerta
+            grau = "alerta" if x.zona == "sugestivo" else "observação, abaixo do corte de alerta"
+            t = f"Modelo auxiliar ({grau}): possível {nome} ({p}); escore de modelo; não confirma nem afasta."
         else:
             t = f"Modelo auxiliar: indeterminado para {nome}; não permite afirmar nem afastar."
         out.append(_fr("sinais_modelo", t, Nivel.SUGERIDO_MODELO, [x.id], x.fontes))

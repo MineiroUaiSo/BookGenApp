@@ -179,7 +179,7 @@ class Fatos:
         if patologia in CAL.INSUFFICIENT_EVIDENCE:
             return False
         if patologia in self.zonas:               # zona calibrada manda; escore bruto isolado não vale
-            return self.zonas[patologia] in CAL.ALERT_ZONES      # 'possível' (R6) e 'sugestivo' são alertas exibidos
+            return self.zonas[patologia] in CAL.ALERT_ZONES      # exibidos: 'sugestivo' = alerta, 'possível' = observação (R6)
         slug = "rx.model." + patologia.lower().replace(" ", "_")
         if slug in self.codigos:
             return True

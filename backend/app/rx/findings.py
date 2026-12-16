@@ -143,9 +143,10 @@ def _ctr_findings(img: RXImageAnalysis, v: float, vname: str, tag: str) -> list[
                         severity=sev, evidence=ev + ["a silhueta inclui coração e pericárdio e não identifica a câmara; correlacionar clinicamente"],
                         references=refs, confidence=c * (0.8 if a.pediatric else 1.0))]
     if a.category == "limitrofe":
-        return [Finding(code="rx.cardiothoracic_ratio_borderline",
-                        label=f"Índice cardiotorácico na faixa limítrofe ({a.band_text} em {vname}): {a.text}; não confirma nem afasta aumento da silhueta cardíaca",
-                        severity="borderline", evidence=ev + ["conferir manualmente e, se houver dúvida, correlacionar com perfil e clínica"],
+        # decisão do dono (R6): faixa limítrofe = OBSERVAÇÃO com valor + intervalo, fora do orçamento de alertas
+        return [Finding(code=CTR_OBSERVATION_CODE,
+                        label=f"Observação: índice cardiotorácico na faixa limítrofe ({a.band_text} em {vname}): {a.text}; não confirma nem afasta aumento da silhueta cardíaca",
+                        severity="borderline", evidence=ev + ["observação, não alerta: conferir manualmente e, se houver dúvida, correlacionar com perfil e clínica"],
                         references=refs, confidence=round(c * 0.6, 2))]
     return []
 
@@ -227,6 +228,29 @@ def _frontal_findings(img: RXImageAnalysis, tag: str) -> list[Finding]:
     return out
 
 
+# R6 (decisão do dono, final): observações aparecem com valor/probabilidade, mas NÃO contam como alerta (orçamento de
+# alertas, manchete de "achados"): ICT na faixa limítrofe e escore de modelo 'possível' (espec. ≈ 0,85). 'Sugestivo'
+# (espec. ≈ 0,90) e ICT 'aumentado' continuam alertas. Técnica e 'indeterminado' já eram não-alertas.
+CTR_OBSERVATION_CODE = "rx.cardiothoracic_ratio_borderline"
+MODEL_POSSIBLE_PREFIX = "rx.model_possible."
+OBSERVATION_PREFIXES = (CTR_OBSERVATION_CODE, MODEL_POSSIBLE_PREFIX, "rx.model_indeterminate.",
+                        "rx.technique_limitations", "rx.cardiothoracic_ratio_not_assessed", "rx.cardiothoracic_ratio_normal")
+
+
+def _code_sev(f) -> tuple[str, str]:
+    return (f["code"], f["severity"]) if isinstance(f, dict) else (f.code, f.severity)
+
+
+def is_observation(f) -> bool:
+    """Finding (ou dict serializado) exibido como observação: não entra no orçamento de alertas."""
+    return _code_sev(f)[0].lower().startswith(OBSERVATION_PREFIXES)
+
+
+def is_alert(f) -> bool:
+    code, sev = _code_sev(f)
+    return sev != "normal" and not is_observation(f)
+
+
 # R6 (B1 iii): Consolidation/Pneumonia/Lung Opacity/Infiltration overlap heavily (same IU label family); only the
 # strongest one is shown, the others go into its evidence. Codes are unchanged (rx.model.<pathology>).
 OPACITY_GROUP = ("Consolidation", "Pneumonia", "Lung Opacity", "Infiltration")
@@ -271,9 +295,11 @@ def _model_findings(img: RXImageAnalysis) -> list[Finding]:
                                evidence=[f"DenseNet121 (torchxrayvision, 'all'): escore {v:.2f} -> probabilidade calibrada ≈ {p:.0%} (curva isotônica ajustada em dev IU, otimista); sinal auxiliar, nunca laudo"] + note,
                                references=[REF_TXRV], confidence=round(min(0.6, p), 2), origin="model"))
         elif z == CAL.ZONE_POSSIBLE:
-            out.append(Finding(code=f"rx.model.{slug}", label=f"Possível {PATHO_PT[k]} (probabilidade calibrada ≈ {p:.0%})",
+            # decisão do dono (R6): 'possível' (espec. ≈ 0,85) é OBSERVAÇÃO com probabilidade, não alerta
+            out.append(Finding(code=f"{MODEL_POSSIBLE_PREFIX}{slug}",
+                               label=f"Possível {PATHO_PT[k]} (probabilidade calibrada ≈ {p:.0%}) — observação do modelo, abaixo do corte de alerta",
                                severity="borderline",
-                               evidence=[f"DenseNet121 (torchxrayvision, 'all'): escore {v:.2f} -> probabilidade calibrada ≈ {p:.0%}; acima do corte de alerta (especificidade ≈ 85% em dev IU, otimista) e abaixo do corte 'sugestivo' (≈ 90%); sinal auxiliar, nunca laudo"] + note,
+                               evidence=[f"DenseNet121 (torchxrayvision, 'all'): escore {v:.2f} -> probabilidade calibrada ≈ {p:.0%}; acima do corte de observação (especificidade ≈ 85% em dev IU, otimista) e abaixo do corte de alerta 'sugestivo' (≈ 90%); sinal auxiliar, nunca laudo"] + note,
                                references=[REF_TXRV], confidence=round(min(0.45, p), 2), origin="model"))
         else:
             out.append(Finding(code=f"rx.model_indeterminate.{slug}",
@@ -318,5 +344,5 @@ def study_findings(images: list[RXImageAnalysis]) -> list[Finding]:
             seen.add(f.code)
             findings.append(f)
     order = {"critical": 0, "abnormal": 1, "borderline": 2, "normal": 3}
-    findings.sort(key=lambda f: order[f.severity])
+    findings.sort(key=lambda f: (is_observation(f), order[f.severity]))     # alertas primeiro, observações depois
     return findings
