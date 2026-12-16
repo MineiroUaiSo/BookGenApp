@@ -149,8 +149,30 @@ _ORDER = ["right_lung", "left_lung", "lung_field", "right_hilum", "left_hilum", 
           "tracheal_bifurcation", "thoracic_spine", "ribs_left", "ribs_right"]
 
 
+PED_CXAS_HEART_MIN_MONTHS = 60   # docs/research/rx_pediatria_modelos_eval.md §6.3 (n=17 PA, 4-17 a; sem evidência < 5 a e AP)
+
+
+def pediatric_cxas_heart_gate(age_months: Optional[float], declared_view: Optional[RXView]) -> bool:
+    """Criança >= 60 meses, PA DECLARADA e CXAS ligado (MEDLENS_RX_CXAS=1): o ICT usa o coração do CXAS
+    (MAE 0,0087 x 0,015 da PSPNet) com os pulmões da PSPNet. Fora disso nada muda."""
+    return (age_months is not None and age_months >= PED_CXAS_HEART_MIN_MONTHS and declared_view == RXView.PA
+            and seg_cxas.enabled())
+
+
+def _resize_mask(m: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    if m.shape == tuple(shape):
+        return m.astype(bool)
+    from PIL import Image
+    return np.asarray(Image.fromarray(m.astype(np.uint8) * 255).resize((shape[1], shape[0]), Image.NEAREST)) > 127
+
+
 def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, use_model: Optional[bool] = None,
-                  region_override: Optional[BodyRegion] = None) -> RXImageAnalysis:
+                  region_override: Optional[BodyRegion] = None, age_months: Optional[float] = None,
+                  declared_view: Optional[RXView] = None) -> RXImageAnalysis:
+    """age_months (pediatria, 0..215) marca o modo pediátrico: nunca ONNX; ICT por coração do CXAS só pelo portão
+    `pediatric_cxas_heart_gate`. declared_view = incidência declarada pelo médico (não a estimada)."""
+    pediatric = age_months is not None
+    cx_frontal = None        # resultado do CXAS já calculado (evita 2a execução de ~60 s)
     img = _as_u8(img_uint8)
     # PHI em pixels: mascara texto queimado ANTES de qualquer heurística/segmentação e do PNG enviado à IA externa
     burned = BurnedTextResult(tag=burned_in_tag(ds))
@@ -225,7 +247,7 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
         origin = "heuristic"
         onnx_front = None
         if allow_model:      # use_model=False (modo pediatrico do oneshot) NUNCA chega aqui: ONNX so em adultos
-            masks = seg_onnx.segment_frontal(work, pediatric=False)   # None enquanto MEDLENS_RX_SEG_BACKEND=pspnet (padrao)
+            masks = seg_onnx.segment_frontal(work, pediatric=pediatric)   # None enquanto MEDLENS_RX_SEG_BACKEND=pspnet (padrao)
             if masks is not None:
                 origin, onnx_front = "model", seg_onnx.info("frontal")
             else:
@@ -252,8 +274,19 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
                     notes.append("escápulas projetadas sobre os campos pulmonares: provável incidência AP")
             masks = canvas_masks(masks)
             s_full = to_canvas(s)
+            cxas_heart = False
+            if origin == "model" and not onnx_front and pediatric_cxas_heart_gate(age_months, declared_view):
+                cx_frontal = seg_cxas.segment(img, "frontal")
+                h = (cx_frontal or {}).get("heart")
+                if h is not None and h.any():
+                    masks["heart"] = _resize_mask(h, masks["left_lung"].shape)   # pulmões continuam da PSPNet
+                    cxas_heart = True
+                    notes.append("pediatria (>= 5 anos, PA declarada): coração do CXAS no lugar do da PSPNet para o ICT")
             structures = _structures(masks, full, scale, spacing, origin, _ORDER,
                                      conf=ONNX_CONF["frontal"] if onnx_front else None)
+            if cxas_heart:
+                structures = [(_structures({"heart": masks["heart"]}, full, scale, spacing, "cxas") or [st])[0]
+                              if st.key == "heart" else st for st in structures]
             measurements, ex = measure.measure_frontal(masks, conv, view.value, origin=origin)
             if origin == "heuristic":
                 measurements = _distrust_heuristic_ctr(measurements, ex, quality)
@@ -270,7 +303,7 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
     elif kind == "chest_lateral":
         hint = seg_model.lung_field_from_probs(info["prob"], s.shape) if info.get("prob") is not None else None
         onnx_lat = None
-        masks = seg_onnx.segment_lateral(work, V.posterior_side_from_tags(ds), pediatric=False) if allow_model else None
+        masks = seg_onnx.segment_lateral(work, V.posterior_side_from_tags(ds), pediatric=pediatric) if allow_model else None
         if masks is not None:
             onnx_lat = seg_onnx.info("perfil")
         else:
@@ -315,7 +348,8 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
                 st.label = "ossos da pelve (limiar)"
 
     if kind in ("chest_frontal", "chest_lateral") and structures and seg_cxas.enabled():
-        cx = seg_cxas.segment(img, "lateral" if kind == "chest_lateral" else "frontal")
+        cx = cx_frontal if (kind == "chest_frontal" and cx_frontal is not None) else \
+            seg_cxas.segment(img, "lateral" if kind == "chest_lateral" else "frontal")
         add = seg_cxas.fill_masks(cx, {s.key for s in structures}) if cx else {}
         added = _structures(add, full, (1.0, 1.0), spacing, "cxas") if add else []
         if added:
@@ -335,7 +369,7 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
     if oos:
         quality["escopo"] = "FORA DE ESCOPO — " + str(oos_reason)
     return RXImageAnalysis(
-        instance_id=instance_id, view=view, region=region, image_png_b64=encode_png_b64(img),
+        instance_id=instance_id, view=view, region=region, image_png_b64=encode_png_b64(img), age_months=age_months,
         width=Ww, height=Hh, pixel_spacing_mm=list(spacing) if spacing else None,
         structures=structures, measurements=measurements, model_scores=scores,
         model_probs=probs, model_zones=zones, quality=quality,

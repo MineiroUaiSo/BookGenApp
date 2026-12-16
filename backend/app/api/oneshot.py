@@ -135,8 +135,9 @@ def _validar_imagem(dados: bytes, ext: str) -> None:
         raise _erro(422, "imagem_invalida", "Não foi possível ler a imagem.") from None
 
 
-def _analisar(tipo: str, caminho: Path, layout: str = "auto"):
-    """Motor de análise (sem modelo, sem IA). Importações pesadas ficam aqui dentro."""
+def _analisar(tipo: str, caminho: Path, layout: str = "auto", **rx_ctx: Any):
+    """Motor de análise (sem modelo, sem IA). Importações pesadas ficam aqui dentro.
+    rx_ctx (só RX): age_months e declared_view chegam à análise (modo pediátrico: nunca ONNX; portão do ICT)."""
     from app.dicom.render import open_image
 
     if tipo == "ecg":
@@ -147,8 +148,21 @@ def _analisar(tipo: str, caminho: Path, layout: str = "auto"):
     from app.rx import analyze_image
     from app.schemas import RXAnalysis
 
-    img = analyze_image(open_image(caminho, gray=True), "oneshot", None, use_model=False)
+    img = analyze_image(open_image(caminho, gray=True), "oneshot", None, use_model=False, **rx_ctx)
     return RXAnalysis(study_id="oneshot", images=[img])
+
+
+def _rx_ctx(idade: Optional[int], declaradas: Optional[dict[str, Optional[str]]]) -> dict[str, Any]:
+    """Contexto pediátrico para a análise de RX: idade (meses) e incidência DECLARADA (PA/AP; perfil/outro = None)."""
+    from app.schemas import RXView
+
+    ctx: dict[str, Any] = {}
+    if idade is not None:
+        ctx["age_months"] = float(idade)
+    inc = (declaradas or {}).get("incidencia_declarada")
+    if inc in ("pa", "ap"):
+        ctx["declared_view"] = RXView.PA if inc == "pa" else RXView.AP
+    return ctx
 
 
 def _processar(tipo: str, dados: bytes, ext: str, idade: Optional[int], layout: str,
@@ -158,7 +172,11 @@ def _processar(tipo: str, dados: bytes, ext: str, idade: Optional[int], layout: 
         caminho = Path(d) / f"{_NOME_FIXO}.{ext}"
         caminho.write_bytes(dados)
         try:
-            analise = _analisar(tipo, caminho) if layout == "auto" else _analisar(tipo, caminho, layout)
+            ctx = _rx_ctx(idade, declaradas) if tipo == "rx" else {}
+            if ctx:
+                analise = _analisar(tipo, caminho, layout, **ctx)
+            else:
+                analise = _analisar(tipo, caminho) if layout == "auto" else _analisar(tipo, caminho, layout)
         except ValueError:
             raise _erro(422, "imagem_nao_analisavel",
                         "A imagem não pôde ser analisada com segurança. Envie outra foto ou arquivo.") from None

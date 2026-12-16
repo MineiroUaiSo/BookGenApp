@@ -260,6 +260,7 @@ class RXImageAnalysis(BaseModel):
     view: RXView
     region: BodyRegion
     image_png_b64: str                       # rendered 8-bit image used for overlays
+    age_months: Optional[float] = None       # pediatria: idade declarada (0..215); None = adulto/desconhecido
     width: int
     height: int
     pixel_spacing_mm: Optional[list[float]] = None

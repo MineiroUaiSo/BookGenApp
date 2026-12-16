@@ -27,6 +27,7 @@ KEY_OUT = {"sternum": "sternum", "aorta": "aorta", "spine": "spine", "trachea": 
            "left_scapula": "left_scapula", "right_scapula": "right_scapula",
            "left_hemidiaphragm": "left_diaphragm", "right_hemidiaphragm": "right_diaphragm"}
 CXAS_KEYS = set(KEY_OUT.values()) | {"ribs"}
+MAX_SIDE = 1024   # runner input cap (docs/research/rx_pediatria_modelos_eval.md §6.5)
 
 
 def python_path() -> Path:
@@ -60,7 +61,10 @@ def segment(img_u8: np.ndarray, view_class: str) -> Optional[dict[str, np.ndarra
     try:
         with tempfile.TemporaryDirectory(prefix="medlens_cxas_") as td:
             src = Path(td) / "in.png"
-            Image.fromarray(np.asarray(img_u8, np.uint8)).save(src)
+            im_in = Image.fromarray(np.asarray(img_u8, np.uint8))
+            if max(im_in.size) > MAX_SIDE:   # CXAS was OOM-killed on a 4020x4892 film; masks are resized back below
+                im_in.thumbnail((MAX_SIDE, MAX_SIDE), Image.BILINEAR)
+            im_in.save(src)
             cmd = [str(python_path()), "-I", str(RUNNER), "--out", str(Path(td) / "out"), "--view",
                    "lateral" if view_class == "lateral" else "frontal", str(src)]
             proc = _run(cmd, _timeout())

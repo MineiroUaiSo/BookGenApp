@@ -47,7 +47,7 @@ def tmp_raiz(tmp_path, monkeypatch):
 @pytest.fixture
 def stub_analise(monkeypatch):
     """Troca o motor pesado por análises fixture (os testes de plumbing não digitalizam imagem)."""
-    def _stub(tipo, caminho):
+    def _stub(tipo, caminho, *_a, **_kw):
         return _ecg() if tipo == "ecg" else _rx()
     monkeypatch.setattr(oneshot, "_analisar", _stub)
 
@@ -475,3 +475,20 @@ def test_ecg_ignora_campos_de_declaracao_do_rx(client, stub_analise):
 def test_18_anos_continua_400_com_declaracao_e_sem_ia(client, stub_analise):
     r = _post(client, "rx", idade_meses=216, regiao_declarada="torax", incidencia_declarada="pa")
     assert r.status_code == 400 and r.json()["detail"]["codigo"] == "idade_fora_da_faixa"
+
+
+# ------------------------------------------------------------------ idade/incidência declarada chegam à análise de RX
+def test_rx_recebe_idade_e_incidencia_declarada(client, monkeypatch):
+    vistos = []
+
+    def _stub(tipo, caminho, layout="auto", **ctx):
+        vistos.append((tipo, ctx))
+        return _ecg() if tipo == "ecg" else _rx()
+    monkeypatch.setattr(oneshot, "_analisar", _stub)
+    from app.schemas import RXView
+
+    assert _post(client, "rx", idade_meses=72, incidencia_declarada="pa").status_code == 200
+    assert _post(client, "rx", idade_meses=72, incidencia_declarada="perfil").status_code == 200
+    assert _post(client, "ecg", idade_meses=72).status_code == 200
+    assert vistos == [("rx", {"age_months": 72.0, "declared_view": RXView.PA}),
+                      ("rx", {"age_months": 72.0}), ("ecg", {})]
