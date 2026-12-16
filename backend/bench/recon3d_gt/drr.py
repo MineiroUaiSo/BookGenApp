@@ -28,6 +28,8 @@ EVAL_KEYS = list(GT_LABELS)
 UPSAMPLE = 2            # DRR em 0,75 mm/px (TC 1,5 mm): tamanho parecido com um RX reduzido
 MARGIN_TOP_MM = 45.0    # acima do ápice pulmonar (pescoço baixo, como num RX)
 MARGIN_BOT_MM = 30.0    # abaixo da base pulmonar
+MARGIN_LR_MM = 40.0     # além da borda lateral dos pulmões (parede/costelas), como num RX colimado
+MARGIN_AP_MM = 10.0     # além da pele, no perfil
 MU_WATER = 0.02         # 1/mm, ~70 keV
 
 
@@ -92,11 +94,19 @@ def load_case(ct_path: str, mask_path: str, cid: str) -> Case:
     lab = to_view(np.asarray(mi.dataobj, dtype=np.uint8))
     lung = np.isin(lab, GT_LABELS["right_lung"] + GT_LABELS["left_lung"])
     ss = np.where(lung.any((1, 2)))[0]
+    ll = np.where(lung.any((0, 2)))[0]
+    del lung
     s0 = max(0, int(ss.min() - MARGIN_TOP_MM / vox))
     s1 = min(lab.shape[0], int(ss.max() + 1 + MARGIN_BOT_MM / vox))
-    lab = lab[s0:s1]
+    l0 = max(0, int(ll.min() - MARGIN_LR_MM / vox))
+    l1 = min(lab.shape[1], int(ll.max() + 1 + MARGIN_LR_MM / vox))
     hu = to_view(np.asarray(ci.dataobj, dtype=np.int16))[s0:s1]
     body = body_mask(hu)
+    pp = np.where(body.any((0, 1)))[0]
+    p0 = max(0, int(pp.min() - MARGIN_AP_MM / vox))
+    p1 = min(lab.shape[2], int(pp.max() + 1 + MARGIN_AP_MM / vox))
+    lab = lab[s0:s1, l0:l1, p0:p1]
+    hu, body = hu[:, l0:l1, p0:p1], body[:, l0:l1, p0:p1]
     huf = hu.astype(np.float32)
     del hu
     mu = MU_WATER * np.clip(1.0 + huf / 1000.0, 0, None)

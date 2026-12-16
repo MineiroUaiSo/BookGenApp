@@ -323,7 +323,12 @@ def analyze_image(img_uint8: np.ndarray, instance_id: str, ds: Any = None, *, us
                 marcar_estimativas(structures, masks.get("_estimativa", ()))
                 quality["confiabilidade"] = HEUR_WARN
             post = "direita" if int(masks["_posterior"][0]) == 1 else "esquerda"
-            quality["orientação"] = f"coluna à {post} da imagem (estimada)"
+            if int(masks.get("_posterior_conf", [1])[0]) == 1:
+                quality["orientação"] = f"coluna à {post} da imagem (estimada)"
+            else:
+                quality["orientação"] = (f"INCERTA — pistas de imagem discordantes (melhor palpite: coluna à {post}); "
+                                         "coluna e esterno não posicionados")
+                notes.append("perfil sem tag de orientação e pistas discordantes: lado da coluna incerto")
     elif kind == "abdomen":
         masks = canvas_masks(H.segment_abdomen(s))
         quality["confiabilidade"] = HEUR_WARN
