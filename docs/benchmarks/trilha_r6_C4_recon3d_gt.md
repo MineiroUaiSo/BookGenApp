@@ -170,6 +170,87 @@ Observações para o texto mostrado ao usuário: com máscaras perfeitas, o volu
 O acerto de volume com a PA real é uma compensação de erros, não fidelidade. O rótulo "estimativa" e a frase "não
 equivale a TC" continuam justificados.
 
+## Com CXAS no perfil
+
+Rodada de 2026-12-16, mesma bancada (16 TCs do TotalSegmentator, DRR, mesmo cache de TCs), agora com
+`MEDLENS_RX_CXAS=1` (venv `~/medlens-venvs/cxas`): o perfil usa o CXAS para coração, aorta, traqueia, coluna e esterno
+(`trilha_r6_cxas_perfil_log.md`), e a PA usa o CXAS para aorta e traqueia. Foram refeitas as condições **pipeline real
+completo** e **PA real + perfil ideal** (referência), para `hull`, `template` e um **híbrido** montado dentro da bancada
+(sem mudar o app). Código: `bench/recon3d_gt/run_cxas.py` (execução), `compare_cxas.py` (tabelas). Dados:
+`data/bench/recon3d_gt/results_cxas.jsonl`, cache 2D em `pipeline_cxas/`. Mesmas ressalvas de antes: sintético (DRR de
+TC, adultos); o CXAS foi treinado em radiografias, e o desempenho dele em DRR é um bom sinal mas não prova nada em filme
+real. Antes = `results.jsonl` (CXAS desligado). Híbrido = malha do template para **aorta e coluna**, malha do hull para
+o resto (pulmões, coração, traqueia, esterno), cada uma alinhada pelo centróide dos pulmões da própria malha ao da TC
+(a mesma âncora do restante da bancada); se o template falha, usa-se o hull (como `template_ef`).
+
+### 1. O perfil deixou de falhar
+| | antes (sem CXAS) | depois (CXAS) |
+|---|---|---|
+| perfil sem nenhuma estrutura (3D impossível, 422) | **5/16 (31%)** | **0/16** |
+| falhas de reconstrução (hull / template) | 5 / 5 | 0 / 0 |
+| estruturas no perfil | coração 11, coluna 11, esterno 10, traqueia 7, aorta 0 | coração, coluna, esterno, traqueia e aorta **16/16** |
+
+Dice 2D do pipeline contra a projeção ideal (n = 16), perfil, antes → depois: coração 0,14 → **0,84**; aorta 0,00 →
+**0,86**; traqueia 0,03 → **0,89**; coluna 0,19 → **0,86**; esterno 0,05 → **0,87** (campo pulmonar do MedLens
+inalterado: 0,46, 11/16). PA, antes → depois: aorta 0,18 → **0,90**; traqueia 0,62 → **0,86**; esterno 0 → **0,83**
+(o CXAS segmenta o esterno também na PA); pulmões, coração e coluna inalterados.
+
+### 2. 3D, pipeline real completo (n = 16; Dice com ausente = 0 / HD95 mm / erro de volume absoluto %)
+| estrutura | hull antes | hull depois | template depois | **híbrido depois** |
+|---|---|---|---|---|
+| pulmão D | 0,50 / 40 / 20 | **0,75** / 36 / 18 | 0,66 / 33 / 39 | 0,75 / 36 / 18 |
+| pulmão E | 0,48 / 38 / 20 | **0,73** / 33 / 25 | 0,64 / 33 / 38 | 0,73 / 33 / 25 |
+| coração | 0,08 / 120 / 68 | **0,48** / 55 / 55 | 0,33 / 51 / 42 | 0,48 / 55 / 55 |
+| aorta | 0,03 / 175 / 92 | 0,29 / 52 / **105** | 0,36 / 44 / 32 | **0,36 / 44 / 32** |
+| traqueia | 0,02 / 103 / 58 | 0,29 / 46 / 33 | 0,30 / 43 / 35 | 0,29 / 46 / 33 |
+| coluna | 0,04 / 154 / 76 | 0,40 / 61 / 41 (15/16) | 0,37 / 30 / 39 | 0,37 / 30 / 39 |
+| esterno | 0,02 / 136 / 109 | 0,14 / 37 / 30 | 0,17 / 37 / 36 | 0,14 / 37 / 30 |
+
+Diferenças pareadas, hull depois − hull antes, ΔDice [IC 95%]: pulmão D +0,25 [0,07–0,43]; pulmão E +0,25
+[0,08–0,42]; coração **+0,40 [0,30–0,49]** (16/16 casos melhores); aorta +0,26 [0,20–0,31]; traqueia +0,27
+[0,17–0,38]; coluna +0,36 [0,28–0,43]; esterno +0,12 [0,04–0,20]. HD95 cai de 50 a 120 mm nas estruturas moles
+(coração −50 [−76 a −25], aorta −109, coluna −119). Os pulmões melhoram só porque o 3D passa a existir nos 5 casos
+em que o perfil antes não achava nada. O mesmo vale para o template (ΔDice +0,19 a +0,33 nas moles, todos com IC acima de 0).
+O ganho vem do perfil: com PA real + perfil ideal os pulmões, coração e coluna não mudam (Δ ≈ 0,000), e só a aorta
+(+0,20 [0,15–0,25] no hull; +0,19 no template) e o esterno mudam, por causa da PA com CXAS.
+
+### 3. Hull × template com o CXAS (pareado template_ef − hull, depois)
+Pulmões −0,09 [−0,11 a −0,07] / −0,09 [−0,11 a −0,06] e coração **−0,15 [−0,19 a −0,10]** (hull melhor em 14 a 16 de 16); aorta
+**+0,07 [0,02–0,13]** (template melhor em 12/16; HD95 −7,7 mm; erro de volume −73 pp); coluna −0,03 [−0,07–0,01]
+(Dice igual) mas HD95 **−30 mm [−53 a −12]**; traqueia +0,01 [−0,09–0,11] e esterno +0,03 [−0,03–0,09] (sem diferença).
+Ou seja, a conclusão da seção 4 se mantém, só que agora com dados nas 16 TCs: o hull ganha onde há máscara boa
+(pulmões, coração), e o template só compensa na aorta, onde o hull infla o volume (erro de **105%**: o casco visual
+transforma a aorta fina em um tubo gordo; o template tem erro de 32%), e na forma da coluna (HD95).
+
+### 4. Híbrido (template em aorta e coluna, hull no resto)
+Por construção o híbrido é idêntico ao hull nas outras estruturas, e ao template em aorta e coluna. Híbrido − hull
+(pipeline real): aorta **ΔDice +0,074 [0,017–0,127]**, HD95 −7,7 mm [−14,5 a 0,0], erro de volume absoluto **−73 pp
+[−97 a −50]** (105% → 32%); coluna ΔDice −0,027 [−0,066–0,014] (n. s.), HD95 **−30 mm [−53 a −12]**, erro de volume
+−3 pp (n. s.). Híbrido − template_ef: pulmões +0,09 [0,06–0,11], coração +0,15 [0,10–0,19] (hull melhor), sem
+perda em aorta e coluna. Híbrido depois × hull antes (o ganho total do pacote CXAS + híbrido): aorta +0,33 [0,23–0,42],
+coluna +0,33 [0,26–0,39], coração +0,40, traqueia +0,27, esterno +0,12, pulmões +0,25.
+Na condição PA real + perfil ideal (perfil perfeito, não é o caso de uso real) o híbrido ganha na aorta (+0,12 [0,09–0,15],
+erro de volume 89% → 10%) mas **perde na coluna** (−0,09 [−0,13 a −0,05]): com perfil ideal o hull é melhor para a coluna.
+Logo o benefício do template na coluna depende de o perfil ainda ser imperfeito; a aorta é robusta nas duas condições.
+
+### 5. Recomendação
+1. **Ligar o CXAS no perfil (e na PA para aorta/traqueia) é o ganho que importa**: elimina os 31% de perfis sem
+   estrutura e leva o Dice 3D de coração, aorta, traqueia e coluna de 0,02–0,08 para 0,3–0,5 (ΔDice +0,26 a +0,40,
+   ICs acima de 0, 14 a 16 de 16 casos melhores). Sem isso, nenhum método de 3D é utilizável com perfil real.
+2. **`MEDLENS_RECON3D_TEMPLATE=1` global continua não recomendado**: com o CXAS o hull segue melhor em pulmões e coração
+   (−0,09 e −0,15 de Dice para o template).
+3. **Implementar o híbrido por estrutura no app é recomendável, com escopo mínimo: template só para a aorta** (ganho
+   claro e robusto nas duas condições: Dice +0,07 a +0,12, volume 105% → 32% e 89% → 10%). A coluna pelo template
+   melhora a forma (HD95 −30 mm) mas não o Dice nem o volume e piora com perfil ideal: opcional, baixa prioridade.
+   Pulmões, coração, traqueia e esterno ficam no hull. A bancada fez o híbrido combinando as duas malhas depois da
+   reconstrução; no app isso exige rodar os dois métodos e fundir as malhas (ou o template só para a aorta), uma mudança
+   de `recon3d/` que não fiz aqui.
+4. Mesmo com o CXAS o 3D está longe do teto: coração 0,48 (teto com perfil ideal 0,68), aorta 0,29 a 0,36, esterno 0,14
+   a 0,17. A fraqueza que sobra é geométrica (o casco de duas silhuetas não recupera a espessura) e o campo pulmonar do
+   perfil (11/16, Dice 0,46), não mais a segmentação do perfil. O volume continua sem uso clínico.
+5. Limite do achado: n = 16 adultos sintéticos, com um mesmo modelo de DRR; o CXAS em DRR tem Dice 2D 0,84 a 0,90,
+   provavelmente otimista frente a filme real. Confirmar em perfis reais com TC pareada, se algum dia houver.
+
 ## 5. Limitações
 
 - DRR paralelo e sintético: sem magnificação (a PA real tem cerca de 1,1), sem espalhamento nem grade, com contraste
@@ -187,6 +268,8 @@ equivale a TC" continuam justificados.
   bootstrap sobre casos.
 
 ## 6. Reprodução
+
+Com CXAS: `MEDLENS_RX_CXAS=1 MEDLENS_RX_THREADS=2 OMP_NUM_THREADS=2 python -m bench.recon3d_gt.run_cxas` e `python -m bench.recon3d_gt.compare_cxas --masks2d`.
 
 ```bash
 cd backend
@@ -488,3 +571,150 @@ incidências detectadas (PA, perfil): PA/LATERAL: 16
 | LAT | traqueia | 0.03 [0.00–0.07] | 3/16 |
 | LAT | coluna | 0.19 [0.10–0.30] | 11/16 |
 | LAT | esterno | 0.05 [0.01–0.11] | 6/16 |
+
+## Apêndice B: saída completa de `bench.recon3d_gt.compare_cxas --masks2d` (CXAS)
+
+
+#### Pipeline real completo: Dice (ausente = 0) / HD95 mm (só presentes) / erro de volume % (média abs., só presentes)
+
+| estrutura | hull antes | template_ef antes | hull depois | template_ef depois | hybrid depois |
+|---|---|---|---|---|---|
+| pulmão D | 0.50 / 40 / 20% (11/16) | 0.47 / 34 / 36% (11/16) | 0.75 / 36 / 18% (16/16) | 0.66 / 33 / 39% (16/16) | 0.75 / 36 / 18% (16/16) |
+| pulmão E | 0.48 / 38 / 20% (11/16) | 0.45 / 34 / 36% (11/16) | 0.73 / 33 / 25% (16/16) | 0.64 / 33 / 38% (16/16) | 0.73 / 33 / 25% (16/16) |
+| coração | 0.08 / 120 / 68% (7/16) | 0.11 / 89 / 58% (11/16) | 0.48 / 55 / 55% (16/16) | 0.33 / 51 / 42% (16/16) | 0.48 / 55 / 55% (16/16) |
+| aorta | 0.03 / 175 / 92% (9/16) | 0.03 / 166 / 92% (9/16) | 0.29 / 52 / 105% (16/16) | 0.36 / 44 / 32% (16/16) | 0.36 / 44 / 32% (16/16) |
+| traqueia | 0.02 / 103 / 58% (7/16) | 0.08 / 77 / 70% (11/16) | 0.29 / 46 / 33% (16/16) | 0.30 / 43 / 35% (16/16) | 0.29 / 46 / 33% (16/16) |
+| coluna | 0.04 / 154 / 76% (8/16) | 0.11 / 71 / 66% (9/16) | 0.40 / 61 / 41% (15/16) | 0.37 / 30 / 39% (15/16) | 0.37 / 30 / 39% (15/16) |
+| esterno | 0.02 / 136 / 109% (9/16) | 0.02 / 124 / 256% (9/16) | 0.14 / 37 / 30% (16/16) | 0.17 / 37 / 36% (16/16) | 0.14 / 37 / 30% (16/16) |
+
+##### Pareados (Pipeline real completo); Δ = B − A, Dice ausente = 0, [IC95 bootstrap]; HD95 só onde ambos presentes; Δ erro de volume = |erro| B − |erro| A
+
+| comparação | estrutura | ΔDice | ΔHD95 (mm) | Δ|erro vol| (pp) | B>A em Dice |
+|---|---|---|---|---|---|
+| hull depois − hull antes | pulmão D | 0.248 [0.065–0.434] | -1.0 [-1.3–-0.7] | -1 [-3–0] | 15/16 |
+| hull depois − hull antes | pulmão E | 0.247 [0.080–0.415] | -3.3 [-6.6–-0.5] | -2 [-6–3] | 14/16 |
+| hull depois − hull antes | coração | 0.399 [0.300–0.487] | -50.0 [-75.6–-24.7] | -2 [-42–46] | 16/16 |
+| hull depois − hull antes | aorta | 0.256 [0.195–0.309] | -108.9 [-120.2–-98.3] | 49 [-1–101] | 16/16 |
+| hull depois − hull antes | traqueia | 0.272 [0.169–0.376] | -40.6 [-58.0–-24.4] | -13 [-41–16] | 14/16 |
+| hull depois − hull antes | coluna | 0.356 [0.276–0.433] | -119.0 [-165.1–-77.5] | -38 [-65–-9] | 14/16 |
+| hull depois − hull antes | esterno | 0.116 [0.043–0.202] | -92.8 [-141.6–-50.0] | -79 [-129–-30] | 8/16 |
+| template_ef depois − template_ef antes | pulmão D | 0.199 [0.043–0.354] | 0.1 [0.0–0.2] | 0 [0–0] | 6/16 |
+| template_ef depois − template_ef antes | pulmão E | 0.193 [0.041–0.343] | 0.1 [0.0–0.4] | 0 [-0–0] | 7/16 |
+| template_ef depois − template_ef antes | coração | 0.223 [0.126–0.304] | -30.3 [-51.5–-8.8] | -23 [-32–-15] | 14/16 |
+| template_ef depois − template_ef antes | aorta | 0.331 [0.231–0.418] | -105.1 [-118.6–-89.7] | -46 [-72–-19] | 15/16 |
+| template_ef depois − template_ef antes | traqueia | 0.219 [0.080–0.350] | -25.4 [-44.6–-8.9] | -27 [-99–23] | 11/16 |
+| template_ef depois − template_ef antes | coluna | 0.260 [0.177–0.335] | -52.4 [-90.9–-22.6] | -31 [-44–-18] | 13/16 |
+| template_ef depois − template_ef antes | esterno | 0.153 [0.054–0.273] | -92.9 [-131.5–-54.7] | -209 [-401–-51] | 7/16 |
+| template_ef − hull (depois) | pulmão D | -0.086 [-0.110–-0.065] | -3.1 [-5.3–-0.4] | 21 [13–28] | 0/16 |
+| template_ef − hull (depois) | pulmão E | -0.085 [-0.113–-0.057] | -0.1 [-2.3–2.3] | 13 [1–23] | 1/16 |
+| template_ef − hull (depois) | coração | -0.148 [-0.187–-0.104] | -4.4 [-7.4–-1.9] | -13 [-40–10] | 2/16 |
+| template_ef − hull (depois) | aorta | 0.074 [0.017–0.127] | -7.7 [-14.5–-0.0] | -73 [-97–-50] | 12/16 |
+| template_ef − hull (depois) | traqueia | 0.008 [-0.094–0.111] | -2.8 [-8.9–2.6] | 2 [-13–21] | 7/16 |
+| template_ef − hull (depois) | coluna | -0.027 [-0.066–0.014] | -30.2 [-52.8–-11.7] | -3 [-23–15] | 5/16 |
+| template_ef − hull (depois) | esterno | 0.034 [-0.025–0.090] | 0.1 [-2.5–3.1] | 5 [-6–18] | 6/16 |
+| híbrido − hull (depois) | pulmão D | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| híbrido − hull (depois) | pulmão E | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| híbrido − hull (depois) | coração | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| híbrido − hull (depois) | aorta | 0.074 [0.017–0.127] | -7.7 [-14.5–-0.0] | -73 [-97–-50] | 12/16 |
+| híbrido − hull (depois) | traqueia | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| híbrido − hull (depois) | coluna | -0.027 [-0.066–0.014] | -30.2 [-52.8–-11.7] | -3 [-23–15] | 5/16 |
+| híbrido − hull (depois) | esterno | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| híbrido − template_ef (depois) | pulmão D | 0.086 [0.065–0.110] | 3.1 [0.4–5.3] | -21 [-28–-13] | 16/16 |
+| híbrido − template_ef (depois) | pulmão E | 0.085 [0.057–0.113] | 0.1 [-2.3–2.3] | -13 [-23–-1] | 15/16 |
+| híbrido − template_ef (depois) | coração | 0.148 [0.104–0.187] | 4.4 [1.9–7.4] | 13 [-10–40] | 14/16 |
+| híbrido − template_ef (depois) | aorta | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| híbrido − template_ef (depois) | traqueia | -0.008 [-0.111–0.094] | 2.8 [-2.6–8.9] | -2 [-21–13] | 7/16 |
+| híbrido − template_ef (depois) | coluna | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| híbrido − template_ef (depois) | esterno | -0.034 [-0.090–0.025] | -0.1 [-3.1–2.5] | -5 [-18–6] | 3/16 |
+| híbrido depois − hull antes | pulmão D | 0.248 [0.065–0.434] | -1.0 [-1.3–-0.7] | -1 [-3–0] | 15/16 |
+| híbrido depois − hull antes | pulmão E | 0.247 [0.080–0.415] | -3.3 [-6.6–-0.5] | -2 [-6–3] | 14/16 |
+| híbrido depois − hull antes | coração | 0.399 [0.300–0.487] | -50.0 [-75.6–-24.7] | -2 [-42–46] | 16/16 |
+| híbrido depois − hull antes | aorta | 0.329 [0.232–0.415] | -113.8 [-130.6–-94.7] | -46 [-70–-20] | 15/16 |
+| híbrido depois − hull antes | traqueia | 0.272 [0.169–0.376] | -40.6 [-58.0–-24.4] | -13 [-41–16] | 14/16 |
+| híbrido depois − hull antes | coluna | 0.329 [0.256–0.391] | -135.9 [-176.7–-94.9] | -44 [-54–-31] | 14/16 |
+| híbrido depois − hull antes | esterno | 0.116 [0.043–0.202] | -92.8 [-141.6–-50.0] | -79 [-129–-30] | 8/16 |
+
+#### PA real + perfil ideal: Dice (ausente = 0) / HD95 mm (só presentes) / erro de volume % (média abs., só presentes)
+
+| estrutura | hull antes | template_ef antes | hull depois | template_ef depois | hybrid depois |
+|---|---|---|---|---|---|
+| pulmão D | 0.83 / 29 / 7% (16/16) | 0.78 / 23 / 23% (16/16) | 0.83 / 29 / 7% (16/16) | 0.78 / 23 / 23% (16/16) | 0.83 / 29 / 7% (16/16) |
+| pulmão E | 0.82 / 24 / 12% (16/16) | 0.75 / 24 / 20% (16/16) | 0.82 / 24 / 12% (16/16) | 0.75 / 24 / 20% (16/16) | 0.82 / 24 / 12% (16/16) |
+| coração | 0.69 / 31 / 19% (16/16) | 0.43 / 25 / 43% (16/16) | 0.68 / 31 / 19% (16/16) | 0.43 / 25 / 43% (16/16) | 0.68 / 31 / 19% (16/16) |
+| aorta | 0.24 / 152 / 76% (16/16) | 0.37 / 37 / 54% (16/16) | 0.44 / 30 / 89% (16/16) | 0.55 / 20 / 10% (16/16) | 0.55 / 20 / 10% (16/16) |
+| traqueia | 0.52 / 26 / 41% (16/16) | 0.33 / 23 / 22% (16/16) | 0.57 / 12 / 17% (16/16) | 0.33 / 23 / 29% (16/16) | 0.57 / 12 / 17% (16/16) |
+| coluna | 0.55 / 35 / 26% (16/16) | 0.46 / 18 / 41% (16/16) | 0.55 / 35 / 26% (16/16) | 0.46 / 18 / 41% (16/16) | 0.46 / 18 / 41% (16/16) |
+| esterno | 0.29 / 18 / 24% (16/16) | 0.38 / 18 / 27% (16/16) | 0.33 / 15 / 13% (16/16) | 0.41 / 17 / 14% (16/16) | 0.33 / 15 / 13% (16/16) |
+
+##### Pareados (PA real + perfil ideal); Δ = B − A, Dice ausente = 0, [IC95 bootstrap]; HD95 só onde ambos presentes; Δ erro de volume = |erro| B − |erro| A
+
+| comparação | estrutura | ΔDice | ΔHD95 (mm) | Δ|erro vol| (pp) | B>A em Dice |
+|---|---|---|---|---|---|
+| hull depois − hull antes | pulmão D | 0.000 [-0.001–0.002] | -0.0 [-0.2–0.1] | 0 [-0–0] | 7/16 |
+| hull depois − hull antes | pulmão E | 0.000 [-0.001–0.002] | -0.1 [-0.2–-0.0] | -0 [-0–0] | 8/16 |
+| hull depois − hull antes | coração | -0.002 [-0.004–0.001] | 0.0 [-0.2–0.2] | 0 [-0–0] | 5/16 |
+| hull depois − hull antes | aorta | 0.201 [0.149–0.252] | -122.2 [-143.4–-93.7] | 13 [1–24] | 15/16 |
+| hull depois − hull antes | traqueia | 0.050 [-0.009–0.124] | -13.7 [-25.5–-4.7] | -24 [-52–-4] | 8/16 |
+| hull depois − hull antes | coluna | -0.000 [-0.003–0.003] | -0.1 [-0.3–0.1] | -0 [-0–0] | 6/16 |
+| hull depois − hull antes | esterno | 0.042 [0.011–0.076] | -3.2 [-5.1–-1.4] | -11 [-18–-4] | 9/16 |
+| template_ef depois − template_ef antes | pulmão D | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| template_ef depois − template_ef antes | pulmão E | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| template_ef depois − template_ef antes | coração | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| template_ef depois − template_ef antes | aorta | 0.186 [0.141–0.239] | -16.7 [-33.0–-2.4] | -44 [-50–-37] | 16/16 |
+| template_ef depois − template_ef antes | traqueia | -0.005 [-0.032–0.033] | -0.9 [-4.1–2.0] | 7 [-3–16] | 4/16 |
+| template_ef depois − template_ef antes | coluna | -0.001 [-0.005–0.001] | -0.0 [-0.1–0.1] | -0 [-0–0] | 4/16 |
+| template_ef depois − template_ef antes | esterno | 0.034 [-0.006–0.081] | -1.6 [-6.6–2.4] | -13 [-22–-4] | 8/16 |
+| template_ef − hull (depois) | pulmão D | -0.049 [-0.063–-0.037] | -6.2 [-8.2–-4.3] | 16 [11–20] | 0/16 |
+| template_ef − hull (depois) | pulmão E | -0.071 [-0.086–-0.059] | -0.2 [-2.0–1.6] | 9 [-2–18] | 0/16 |
+| template_ef − hull (depois) | coração | -0.253 [-0.277–-0.225] | -6.7 [-9.9–-3.9] | 24 [15–30] | 0/16 |
+| template_ef − hull (depois) | aorta | 0.117 [0.088–0.146] | -9.9 [-12.2–-7.7] | -79 [-88–-71] | 15/16 |
+| template_ef − hull (depois) | traqueia | -0.248 [-0.329–-0.166] | 10.6 [8.8–12.4] | 12 [2–23] | 2/16 |
+| template_ef − hull (depois) | coluna | -0.091 [-0.128–-0.049] | -16.5 [-40.2–0.3] | 16 [5–26] | 2/16 |
+| template_ef − hull (depois) | esterno | 0.084 [0.015–0.144] | 1.8 [-0.7–4.6] | 1 [-2–6] | 12/16 |
+| híbrido − hull (depois) | pulmão D | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| híbrido − hull (depois) | pulmão E | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| híbrido − hull (depois) | coração | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| híbrido − hull (depois) | aorta | 0.117 [0.088–0.146] | -9.9 [-12.2–-7.7] | -79 [-88–-71] | 15/16 |
+| híbrido − hull (depois) | traqueia | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| híbrido − hull (depois) | coluna | -0.091 [-0.128–-0.049] | -16.5 [-40.2–0.3] | 16 [5–26] | 2/16 |
+| híbrido − hull (depois) | esterno | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| híbrido − template_ef (depois) | pulmão D | 0.049 [0.037–0.063] | 6.2 [4.3–8.2] | -16 [-20–-11] | 16/16 |
+| híbrido − template_ef (depois) | pulmão E | 0.071 [0.059–0.086] | 0.2 [-1.6–2.0] | -9 [-18–2] | 16/16 |
+| híbrido − template_ef (depois) | coração | 0.253 [0.225–0.277] | 6.7 [3.9–9.9] | -24 [-30–-15] | 16/16 |
+| híbrido − template_ef (depois) | aorta | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| híbrido − template_ef (depois) | traqueia | 0.248 [0.166–0.329] | -10.6 [-12.4–-8.8] | -12 [-23–-2] | 14/16 |
+| híbrido − template_ef (depois) | coluna | 0.000 [0.000–0.000] | 0.0 [0.0–0.0] | 0 [0–0] | 0/16 |
+| híbrido − template_ef (depois) | esterno | -0.084 [-0.144–-0.015] | -1.8 [-4.6–0.7] | -1 [-6–2] | 3/16 |
+| híbrido depois − hull antes | pulmão D | 0.000 [-0.001–0.002] | -0.0 [-0.2–0.1] | 0 [-0–0] | 7/16 |
+| híbrido depois − hull antes | pulmão E | 0.000 [-0.001–0.002] | -0.1 [-0.2–-0.0] | -0 [-0–0] | 8/16 |
+| híbrido depois − hull antes | coração | -0.002 [-0.004–0.001] | 0.0 [-0.2–0.2] | 0 [-0–0] | 5/16 |
+| híbrido depois − hull antes | aorta | 0.318 [0.277–0.357] | -132.2 [-152.8–-105.0] | -66 [-82–-54] | 16/16 |
+| híbrido depois − hull antes | traqueia | 0.050 [-0.009–0.124] | -13.7 [-25.5–-4.7] | -24 [-52–-4] | 8/16 |
+| híbrido depois − hull antes | coluna | -0.091 [-0.128–-0.049] | -16.6 [-40.4–0.2] | 16 [5–26] | 2/16 |
+| híbrido depois − hull antes | esterno | 0.042 [0.011–0.076] | -3.2 [-5.1–-1.4] | -11 [-18–-4] | 9/16 |
+
+#### Perfil: nada encontrado (nenhuma estrutura) e entradas
+
+- antes: lista vazia 5/16; sem nenhuma estrutura além de pulmão/diafragma 5/16; falhas do método {'hull': 5, 'template': 5}
+  - LAT: diaphragm 11/16, heart 11/16, lung_field 11/16, spine 11/16, sternum 10/16, trachea 7/16
+- depois: lista vazia 0/16; sem nenhuma estrutura além de pulmão/diafragma 0/16; falhas do método {'hull': 0, 'template': 0}
+  - LAT: aorta 16/16, heart 16/16, spine 16/16, sternum 16/16, trachea 16/16, diaphragm 11/16, lung_field 11/16
+
+#### Dice 2D do pipeline com CXAS contra a projeção ideal
+
+| incidência | estrutura | Dice 2D médio [IC 95%] | presente |
+|---|---|---|---|
+| PA | pulmão D | 0.84 [0.82–0.86] | 16/16 |
+| PA | pulmão E | 0.88 [0.86–0.89] | 16/16 |
+| PA | coração | 0.80 [0.76–0.83] | 16/16 |
+| PA | aorta | 0.90 [0.88–0.92] | 16/16 |
+| PA | traqueia | 0.86 [0.84–0.88] | 16/16 |
+| PA | coluna | 0.68 [0.60–0.75] | 16/16 |
+| PA | esterno | 0.83 [0.80–0.86] | 16/16 |
+| LAT | pulmões (campo) | 0.46 [0.28–0.64] | 11/16 |
+| LAT | coração | 0.84 [0.83–0.85] | 16/16 |
+| LAT | aorta | 0.86 [0.82–0.89] | 16/16 |
+| LAT | traqueia | 0.89 [0.87–0.90] | 16/16 |
+| LAT | coluna | 0.86 [0.82–0.89] | 16/16 |
+| LAT | esterno | 0.87 [0.83–0.90] | 16/16 |
+
